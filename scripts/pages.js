@@ -393,6 +393,7 @@ window.SMART_HOME_PAGES = (function () {
 
   function home(site) {
     const c = site?.content || {};
+    const apk = site?.latestApk;
     const banner = c.hero_banner_url
       ? `<img src="${esc(c.hero_banner_url)}" alt="UniSpace Automation Smart Living" style="width:100%;max-height:220px;object-fit:cover;border-radius:18px;margin-bottom:16px;" />`
       : '';
@@ -412,6 +413,28 @@ window.SMART_HOME_PAGES = (function () {
             <a class="btn-3d btn-3d-primary" href="#/contact" data-route="contact">Request a Customized Consultation</a>
             <a class="btn-3d btn-3d-secondary" href="#/features" data-route="features">Explore Lifestyle Modes</a>
           </div>
+          <div class="cta-row" style="margin-top:12px;">
+            ${apk ? `
+              <button
+                type="button"
+                class="btn-3d btn-3d-primary"
+                data-apk-download-btn
+                data-download-url="/api/public/apk/latest/download"
+                data-download-filename="UniSpaceAutomation-v${esc(apk.version)}.apk"
+              >
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M5 10v5a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-5"></path>
+                  <path d="M8 6l1.5 2M16 6l-1.5 2"></path>
+                  <path d="M12 4v8"></path>
+                  <polyline points="9 9 12 12 15 9"></polyline>
+                </svg>
+                <span>Download Android APK</span>
+              </button>
+            ` : `
+              <p class="card-text" style="margin:0;font-weight:600;">Android application is currently unavailable.</p>
+            `}
+          </div>
+          ${apk ? `<div data-apk-dl-status class="card-text" hidden style="margin-top:8px;font-size:0.86rem;font-weight:600;"></div>` : ''}
         </div>
 
         <aside class="panel-3d card-pad" aria-label="Smart Living Highlights">
