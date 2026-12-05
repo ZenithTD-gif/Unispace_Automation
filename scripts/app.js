@@ -92,6 +92,90 @@
   }
 
   function bindPageInteractions() {
+    mainEl.querySelectorAll('[data-apk-download-btn]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const url = btn.getAttribute('data-download-url') || '/api/public/apk/latest/download';
+        const filename = btn.getAttribute('data-download-filename') || 'UniSpaceAutomation.apk';
+        const card = btn.closest('section, .panel-3d') || mainEl;
+        const progWrap = card.querySelector('[data-apk-dl-progress]');
+        const progFill = card.querySelector('[data-apk-dl-fill]');
+        const progPct = card.querySelector('[data-apk-dl-pct]');
+        const statusEl = card.querySelector('[data-apk-dl-status]');
+
+        btn.disabled = true;
+        if (statusEl) { statusEl.hidden = true; statusEl.style.color = ''; }
+        if (progWrap) progWrap.hidden = false;
+        if (progFill) progFill.style.width = '0%';
+        if (progPct) progPct.textContent = '0%';
+
+        try {
+          const res = await fetch(url, { redirect: 'follow' });
+          if (!res.ok) {
+            const errJson = await res.json().catch(() => ({}));
+            throw new Error(errJson.error || `Download failed (${res.status})`);
+          }
+          const total = Number(res.headers.get('Content-Length') || 0);
+          if (res.body && typeof res.body.getReader === 'function') {
+            const reader = res.body.getReader();
+            const chunks = [];
+            let received = 0;
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              chunks.push(value);
+              received += value.length;
+              if (total > 0) {
+                const pct = Math.min(100, Math.round((received / total) * 100));
+                if (progFill) progFill.style.width = `${pct}%`;
+                if (progPct) progPct.textContent = `${pct}%`;
+              }
+            }
+            const blob = new Blob(chunks, { type: 'application/vnd.android.package-archive' });
+            const blobUrl = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = blobUrl;
+            a.download = filename;
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            setTimeout(() => URL.revokeObjectURL(blobUrl), 15000);
+          } else {
+            window.location.assign(url);
+          }
+          if (progFill) progFill.style.width = '100%';
+          if (progPct) progPct.textContent = '100%';
+          if (statusEl) {
+            statusEl.hidden = false;
+            statusEl.style.color = '#166534';
+            statusEl.textContent = `Downloaded ${filename} successfully.`;
+          }
+          showToast(`Downloading ${filename}`);
+        } catch (err) {
+          // If CORS blocks fetch() on cross-origin redirect, fall back to direct browser download
+          if (err instanceof TypeError) {
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = filename;
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            if (progWrap) progWrap.hidden = true;
+            showToast(`Starting download for ${filename}...`);
+          } else {
+            if (progWrap) progWrap.hidden = true;
+            if (statusEl) {
+              statusEl.hidden = false;
+              statusEl.style.color = '#b91c1c';
+              statusEl.textContent = err.message || 'Download failed. Please try again.';
+            }
+            showToast(err.message || 'Download failed.');
+          }
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    });
+
     mainEl.querySelectorAll('[data-toast]').forEach((btn) => {
       btn.addEventListener('click', () => showToast(btn.getAttribute('data-toast')));
     });

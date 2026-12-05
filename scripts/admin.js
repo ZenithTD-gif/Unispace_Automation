@@ -28,6 +28,8 @@
     inquirySort: 'desc',
     quotations: [],
     apks: [],
+    editingApk: null,
+    pendingApkFile: null,
     support: [],
     supportFilter: '',
     supportSearch: '',
@@ -533,38 +535,263 @@
     `;
   }
 
+  function formatBytes(bytes) {
+    const n = Number(bytes || 0);
+    if (!n) return '0 KB';
+    if (n >= 1048576) return `${(n / 1048576).toFixed(2)} MB`;
+    return `${Math.max(1, Math.round(n / 1024))} KB`;
+  }
+
+  function uploadWithProgress(url, formData, onProgress) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', url, true);
+      xhr.withCredentials = true;
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && onProgress) {
+          onProgress(Math.round((ev.loaded / ev.total) * 100));
+        }
+      };
+      xhr.onload = () => {
+        let json = {};
+        try { json = JSON.parse(xhr.responseText || '{}'); } catch { /* ignore */ }
+        if (xhr.status >= 200 && xhr.status < 300 && json.success) {
+          resolve(json.data);
+        } else {
+          reject(new Error(json.error || `Upload failed (${xhr.status})`));
+        }
+      };
+      xhr.onerror = () => reject(new Error('Network error while uploading APK.'));
+      xhr.send(formData);
+    });
+  }
+
   function renderApksTab() {
+    const apks = state.apks || [];
+    const publishedApks = apks.filter((a) => a.published);
+    const latestPublished = publishedApks.find((a) => a.is_latest) || publishedApks[0] || null;
+    const totalDownloads = apks.reduce((sum, a) => sum + Number(a.download_count || 0), 0);
+    const lastUpdatedRaw = apks
+      .map((a) => a.updated_at || a.uploaded_at || '')
+      .filter(Boolean)
+      .sort()
+      .reverse()[0];
+    const lastUpdated = lastUpdatedRaw ? lastUpdatedRaw.slice(0, 10) : '—';
+    const nextCode = apks.reduce((mx, a) => Math.max(mx, Number(a.version_code || 0)), 0) + 1;
+    const todayStr = new Date().toISOString().slice(0, 10);
+    const ed = state.editingApk;
+
     return `
-      <div class="grid-2" style="align-items:start;">
-        <div class="panel-3d card-pad" style="display:grid;gap:12px;">
-          <h2 class="card-title">Upload Android APK Release</h2>
-          <form id="apk-form" style="display:grid;gap:12px;">
-            <input id="apk-version" class="input-3d" required placeholder="Version (e.g. 1.0.1)" />
-            <input id="apk-desc" class="input-3d" placeholder="Short description for visitors" />
-            <textarea id="apk-notes" class="textarea-3d" style="min-height:80px;" placeholder="Release notes / changelog"></textarea>
-            <input id="apk-file" type="file" accept=".apk" required class="input-3d" />
-            <label style="display:flex;align-items:center;gap:8px;font-size:0.9rem;"><input id="apk-latest" type="checkbox" checked /> Set as Latest Release</label>
-            <label style="display:flex;align-items:center;gap:8px;font-size:0.9rem;"><input id="apk-pub" type="checkbox" checked /> Publish to Public Website</label>
-            <button type="submit" class="btn-3d btn-3d-primary">Upload &amp; Save APK</button>
+      <div style="display:grid;gap:20px;">
+        <div class="kpi-grid">
+          <div class="panel-3d card-pad">
+            <span class="badge-3d">Total APK Releases</span>
+            <div class="kpi-value">${apks.length}</div>
+          </div>
+          <div class="panel-3d card-pad">
+            <span class="badge-3d">Current Latest Version</span>
+            <div class="kpi-value" style="font-size:1.45rem;">${latestPublished ? `v${esc(latestPublished.version)}` : 'None'}</div>
+            <div class="card-text" style="font-size:0.8rem;margin-top:4px;">${latestPublished ? `Code ${esc(latestPublished.version_code || 1)}` : 'No published build'}</div>
+          </div>
+          <div class="panel-3d card-pad">
+            <span class="badge-3d">Published Application</span>
+            <div class="kpi-value" style="font-size:1.15rem;line-height:1.3;">${latestPublished ? esc(latestPublished.app_name || 'UniSpace Automation') : 'Unavailable'}</div>
+            <div class="card-text" style="font-size:0.8rem;margin-top:4px;">${publishedApks.length} published release${publishedApks.length === 1 ? '' : 's'}</div>
+          </div>
+          <div class="panel-3d card-pad">
+            <span class="badge-3d">Total Downloads</span>
+            <div class="kpi-value">${totalDownloads}</div>
+          </div>
+          <div class="panel-3d card-pad">
+            <span class="badge-3d">Last Updated Date</span>
+            <div class="kpi-value" style="font-size:1.35rem;">${esc(lastUpdated)}</div>
+          </div>
+        </div>
+
+        <div class="panel-3d card-pad" style="display:grid;gap:16px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
+            <div>
+              <h2 class="card-title" style="margin:0;">Upload New Application</h2>
+              <p class="card-text" style="margin:4px 0 0;font-size:0.86rem;">Upload a signed Android <code>.apk</code> package to Supabase Storage (<code>unispace-apk-releases</code>).</p>
+            </div>
+            <span class="badge-3d">Release Date: ${todayStr}</span>
+          </div>
+
+          <form id="apk-form" style="display:grid;gap:14px;">
+            <div id="apk-dropzone" class="apk-dropzone" tabindex="0" role="button" aria-label="Drag and drop APK file or browse">
+              <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" style="color:var(--electric-blue-bright);">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                <polyline points="17 8 12 3 7 8"></polyline>
+                <line x1="12" y1="3" x2="12" y2="15"></line>
+              </svg>
+              <strong id="apk-drop-title">Drag &amp; Drop your .apk file here</strong>
+              <span id="apk-file-meta" class="card-text" style="font-size:0.84rem;margin:0;">Only signed Android .apk archives are accepted</span>
+              <button type="button" id="apk-browse-btn" class="btn-3d btn-3d-secondary" style="min-height:36px;padding:6px 14px;font-size:0.84rem;">Browse Files</button>
+              <input id="apk-file" type="file" accept=".apk,application/vnd.android.package-archive" hidden />
+            </div>
+
+            <div class="grid-2">
+              <div class="form-field">
+                <label class="form-label" for="apk-app-name">Application Name</label>
+                <input id="apk-app-name" class="input-3d" required value="UniSpace Automation" placeholder="UniSpace Automation" />
+              </div>
+              <div class="form-field">
+                <label class="form-label" for="apk-title">Release Title</label>
+                <input id="apk-title" class="input-3d" placeholder="e.g. Stability & Remote Sync Update" />
+              </div>
+            </div>
+
+            <div class="grid-3">
+              <div class="form-field">
+                <label class="form-label" for="apk-version">Version Name</label>
+                <input id="apk-version" class="input-3d" required placeholder="e.g. 1.0.1" />
+              </div>
+              <div class="form-field">
+                <label class="form-label" for="apk-version-code">Version Code</label>
+                <input id="apk-version-code" class="input-3d" type="number" min="1" required value="${nextCode}" />
+              </div>
+              <div class="form-field">
+                <label class="form-label" for="apk-calc-size">APK File Size</label>
+                <input id="apk-calc-size" class="input-3d" readonly value="Auto-calculated on select" />
+              </div>
+            </div>
+
+            <div class="form-field">
+              <label class="form-label" for="apk-desc">Short Summary (for Client Portal)</label>
+              <input id="apk-desc" class="input-3d" placeholder="Companion Android app for UniSpace smart home control" />
+            </div>
+
+            <div class="form-field">
+              <label class="form-label" for="apk-notes">Release Notes / What's New</label>
+              <textarea id="apk-notes" class="textarea-3d" style="min-height:84px;" placeholder="Describe new features, improvements, and bug fixes..."></textarea>
+            </div>
+
+            <div style="display:flex;flex-wrap:wrap;gap:18px;align-items:center;">
+              <label style="display:flex;align-items:center;gap:8px;font-size:0.9rem;cursor:pointer;">
+                <input type="radio" name="apk-publish-mode" value="publish" checked /> Publish Now
+              </label>
+              <label style="display:flex;align-items:center;gap:8px;font-size:0.9rem;cursor:pointer;">
+                <input type="radio" name="apk-publish-mode" value="draft" /> Save as Draft
+              </label>
+              <label style="display:flex;align-items:center;gap:8px;font-size:0.9rem;cursor:pointer;">
+                <input id="apk-latest" type="checkbox" checked /> Set as Latest Published Release
+              </label>
+            </div>
+
+            <div id="apk-upload-progress" class="apk-progress-wrap" hidden>
+              <div style="display:flex;justify-content:space-between;font-size:0.84rem;">
+                <span id="apk-progress-label">Uploading APK...</span>
+                <strong id="apk-progress-pct">0%</strong>
+              </div>
+              <div class="apk-progress-track"><div id="apk-progress-fill" class="apk-progress-fill"></div></div>
+            </div>
+
+            <div id="apk-upload-status" class="card-text" style="margin:0;font-size:0.86rem;" hidden></div>
+
+            <div class="cta-row">
+              <button type="submit" id="apk-submit-btn" class="btn-3d btn-3d-primary">Upload APK Release</button>
+            </div>
           </form>
         </div>
 
-        <div class="panel-3d card-pad" style="display:grid;gap:12px;">
-          <h2 class="card-title">APK Upload History (${state.apks.length})</h2>
-          ${state.apks.length === 0 ? '<p class="card-text">No APK releases uploaded yet.</p>' : state.apks.map((a) => `
-            <div class="card-3d" style="padding:14px;">
-              <div style="display:flex;justify-content:space-between;gap:8px;align-items:center;">
-                <strong>v${esc(a.version)} (${Math.round(a.file_size / 1024)} KB)</strong>
-                <span class="badge-3d">${a.published ? 'Published' : 'Unpublished'}${a.is_latest ? ' • Latest' : ''}</span>
-              </div>
-              <p class="card-text" style="margin:6px 0 10px;font-size:0.84rem;">${esc(a.release_notes || a.description || a.filename)}</p>
-              <div class="cta-row">
-                <button type="button" class="btn-3d btn-3d-secondary" style="min-height:34px;padding:6px 12px;font-size:0.8rem;" data-toggle-apk-pub="${a.id}">${a.published ? 'Unpublish' : 'Publish'}</button>
-                <button type="button" class="btn-3d btn-3d-secondary" style="min-height:34px;padding:6px 12px;font-size:0.8rem;" data-latest-apk="${a.id}">Set Latest</button>
-                <button type="button" class="btn-3d btn-3d-secondary" style="min-height:34px;padding:6px 12px;font-size:0.8rem;" data-del-apk="${a.id}">Delete</button>
-              </div>
+        ${ed ? `
+          <div class="panel-3d card-pad" style="display:grid;gap:12px;border:1px solid var(--electric-blue);">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+              <h2 class="card-title" style="margin:0;">Edit Release Details — v${esc(ed.version)}</h2>
+              <button type="button" id="apk-edit-cancel" class="btn-3d btn-3d-secondary apk-action-btn">Close</button>
             </div>
-          `).join('')}
+            <form id="apk-edit-form" style="display:grid;gap:12px;">
+              <div class="grid-2">
+                <div class="form-field">
+                  <label class="form-label" for="edit-apk-app-name">Application Name</label>
+                  <input id="edit-apk-app-name" class="input-3d" required value="${esc(ed.app_name || 'UniSpace Automation')}" />
+                </div>
+                <div class="form-field">
+                  <label class="form-label" for="edit-apk-title">Release Title</label>
+                  <input id="edit-apk-title" class="input-3d" value="${esc(ed.release_title || '')}" />
+                </div>
+              </div>
+              <div class="grid-2">
+                <div class="form-field">
+                  <label class="form-label" for="edit-apk-version">Version Name</label>
+                  <input id="edit-apk-version" class="input-3d" required value="${esc(ed.version)}" />
+                </div>
+                <div class="form-field">
+                  <label class="form-label" for="edit-apk-code">Version Code</label>
+                  <input id="edit-apk-code" class="input-3d" type="number" min="1" required value="${esc(ed.version_code || 1)}" />
+                </div>
+              </div>
+              <div class="form-field">
+                <label class="form-label" for="edit-apk-desc">Short Summary</label>
+                <input id="edit-apk-desc" class="input-3d" value="${esc(ed.description || '')}" />
+              </div>
+              <div class="form-field">
+                <label class="form-label" for="edit-apk-notes">Release Notes</label>
+                <textarea id="edit-apk-notes" class="textarea-3d" style="min-height:80px;">${esc(ed.release_notes || '')}</textarea>
+              </div>
+              <div style="display:flex;gap:18px;flex-wrap:wrap;">
+                <label style="display:flex;align-items:center;gap:8px;font-size:0.9rem;"><input id="edit-apk-pub" type="checkbox" ${ed.published ? 'checked' : ''} /> Published</label>
+                <label style="display:flex;align-items:center;gap:8px;font-size:0.9rem;"><input id="edit-apk-latest" type="checkbox" ${ed.is_latest ? 'checked' : ''} /> Latest Published Release</label>
+              </div>
+              <div class="cta-row">
+                <button type="submit" class="btn-3d btn-3d-primary">Save Release Changes</button>
+              </div>
+            </form>
+          </div>
+        ` : ''}
+
+        <div class="panel-3d card-pad" style="display:grid;gap:14px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
+            <h2 class="card-title" style="margin:0;">Application Release Management (${apks.length})</h2>
+            <input id="apk-replace-file" type="file" accept=".apk,application/vnd.android.package-archive" hidden />
+          </div>
+          ${apks.length === 0 ? '<p class="card-text">No APK releases uploaded yet.</p>' : `
+            <div class="table-wrap">
+              <table class="admin-table">
+                <thead>
+                  <tr>
+                    <th>Version</th>
+                    <th>Application Name</th>
+                    <th>File Size</th>
+                    <th>Release Date</th>
+                    <th>Status</th>
+                    <th>Downloads</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${apks.map((a) => `
+                    <tr>
+                      <td>
+                        <strong>v${esc(a.version)}</strong>
+                        <div class="card-text" style="font-size:0.78rem;margin:2px 0 0;">Code ${esc(a.version_code || 1)}${a.release_title ? ` • ${esc(a.release_title)}` : ''}</div>
+                      </td>
+                      <td>${esc(a.app_name || 'UniSpace Automation')}</td>
+                      <td>${formatBytes(a.file_size)}</td>
+                      <td>${esc(String(a.uploaded_at || '').slice(0, 10) || '—')}</td>
+                      <td>
+                        <div style="display:flex;flex-wrap:wrap;gap:6px;">
+                          <span class="status-pill ${a.published ? 'is-published' : 'is-draft'}">${a.published ? 'Published' : 'Draft'}</span>
+                          ${a.is_latest && a.published ? '<span class="status-pill is-latest">Latest</span>' : ''}
+                        </div>
+                      </td>
+                      <td><strong>${esc(a.download_count || 0)}</strong></td>
+                      <td>
+                        <div class="apk-actions-row">
+                          <button type="button" class="btn-3d btn-3d-secondary apk-action-btn" data-toggle-apk-pub="${a.id}">${a.published ? 'Unpublish' : 'Publish'}</button>
+                          ${a.published && !a.is_latest ? `<button type="button" class="btn-3d btn-3d-secondary apk-action-btn" data-latest-apk="${a.id}">Set Latest</button>` : ''}
+                          <button type="button" class="btn-3d btn-3d-secondary apk-action-btn" data-edit-apk="${a.id}">Edit</button>
+                          <button type="button" class="btn-3d btn-3d-secondary apk-action-btn" data-replace-apk="${a.id}">Replace APK</button>
+                          <a class="btn-3d btn-3d-secondary apk-action-btn" href="/api/admin/apks/${a.id}/download" download="UniSpaceAutomation-v${esc(a.version)}.apk">Download</a>
+                          <button type="button" class="btn-3d btn-3d-secondary apk-action-btn" data-del-apk="${a.id}">Delete</button>
+                        </div>
+                      </td>
+                    </tr>
+                  `).join('')}
+                </tbody>
+              </table>
+            </div>
+          `}
         </div>
       </div>
     `;
@@ -705,13 +932,14 @@
       return;
     }
 
+    const pkgIcon = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16.5 9.4l-9-5.19"/><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>';
     const tabs = [
       ['dashboard', 'Dashboard'],
       ['content', 'Website Content'],
       ['catalog', 'Services & Projects'],
       ['inquiries', 'Customer Inquiries'],
       ['quotations', 'Quotations'],
-      ['apks', 'APK Releases'],
+      ['apks', 'Application Management', pkgIcon],
       ['clients', 'Client Accounts'],
       ['support', 'Support & Contact']
     ];
@@ -737,8 +965,8 @@
             </span>
           </div>
           <nav class="admin-nav" aria-label="Admin sections">
-            ${tabs.map(([id, label]) => `
-              <button type="button" class="admin-nav-btn ${state.tab === id ? 'is-active' : ''}" data-admin-tab="${id}">${label}</button>
+            ${tabs.map(([id, label, icon]) => `
+              <button type="button" class="admin-nav-btn ${state.tab === id ? 'is-active' : ''}" data-admin-tab="${id}">${icon || ''}${label}</button>
             `).join('')}
           </nav>
           <div style="margin-top:auto;display:grid;gap:8px;">
@@ -1042,52 +1270,193 @@
       });
     });
 
-    // APK Releases
+    // APK Releases (Application Management)
+    const dropzone = document.getElementById('apk-dropzone');
+    const fileInput = document.getElementById('apk-file');
+    const browseBtn = document.getElementById('apk-browse-btn');
+    const setSelectedApk = (file) => {
+      if (!file) return;
+      if (!file.name.toLowerCase().endsWith('.apk')) {
+        showToast('Invalid file type. Only .apk files are allowed.');
+        return;
+      }
+      state.pendingApkFile = file;
+      const titleEl = document.getElementById('apk-drop-title');
+      const metaEl = document.getElementById('apk-file-meta');
+      const sizeInput = document.getElementById('apk-calc-size');
+      if (titleEl) titleEl.textContent = file.name;
+      if (metaEl) metaEl.textContent = `Selected • ${formatBytes(file.size)}`;
+      if (sizeInput) sizeInput.value = `${formatBytes(file.size)} (${file.size.toLocaleString()} bytes)`;
+      dropzone?.classList.add('has-file');
+    };
+    browseBtn?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      fileInput?.click();
+    });
+    dropzone?.addEventListener('click', () => fileInput?.click());
+    dropzone?.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      dropzone.classList.add('is-dragover');
+    });
+    dropzone?.addEventListener('dragleave', () => dropzone.classList.remove('is-dragover'));
+    dropzone?.addEventListener('drop', (e) => {
+      e.preventDefault();
+      dropzone.classList.remove('is-dragover');
+      const f = e.dataTransfer?.files?.[0];
+      if (f) setSelectedApk(f);
+    });
+    fileInput?.addEventListener('change', () => {
+      const f = fileInput.files?.[0];
+      if (f) setSelectedApk(f);
+    });
+
     document.getElementById('apk-form')?.addEventListener('submit', async (e) => {
       e.preventDefault();
+      const f = state.pendingApkFile || fileInput?.files?.[0];
+      if (!f) { showToast('Please select or drop an .apk file.'); return; }
+      if (!f.name.toLowerCase().endsWith('.apk')) { showToast('Only .apk files are allowed.'); return; }
+      const publishMode = root.querySelector('input[name="apk-publish-mode"]:checked')?.value || 'publish';
       const fd = new FormData();
+      fd.append('app_name', document.getElementById('apk-app-name').value.trim());
+      fd.append('release_title', document.getElementById('apk-title').value.trim());
       fd.append('version', document.getElementById('apk-version').value.trim());
+      fd.append('version_code', document.getElementById('apk-version-code').value.trim());
       fd.append('description', document.getElementById('apk-desc').value.trim());
       fd.append('release_notes', document.getElementById('apk-notes').value.trim());
-      fd.append('is_latest', String(document.getElementById('apk-latest').checked));
-      fd.append('published', String(document.getElementById('apk-pub').checked));
-      const f = document.getElementById('apk-file').files?.[0];
-      if (!f) { showToast('Select an .apk file.'); return; }
+      fd.append('published', String(publishMode === 'publish'));
+      fd.append('is_latest', String(document.getElementById('apk-latest').checked && publishMode === 'publish'));
       fd.append('apk', f);
+
+      const progWrap = document.getElementById('apk-upload-progress');
+      const progFill = document.getElementById('apk-progress-fill');
+      const progPct = document.getElementById('apk-progress-pct');
+      const statusEl = document.getElementById('apk-upload-status');
+      const submitBtn = document.getElementById('apk-submit-btn');
+      if (progWrap) progWrap.hidden = false;
+      if (statusEl) statusEl.hidden = true;
+      if (submitBtn) submitBtn.disabled = true;
+
       try {
-        await api('/api/admin/apks', { method: 'POST', body: fd });
+        await uploadWithProgress('/api/admin/apks', fd, (pct) => {
+          if (progFill) progFill.style.width = `${pct}%`;
+          if (progPct) progPct.textContent = `${pct}%`;
+        });
+        state.pendingApkFile = null;
         await loadTabData('apks');
         render();
-        showToast('APK release uploaded successfully!');
+        showToast('APK release uploaded and saved!');
       } catch (err) {
+        if (statusEl) {
+          statusEl.hidden = false;
+          statusEl.style.color = '#b91c1c';
+          statusEl.textContent = err.message;
+        }
         showToast(err.message);
+      } finally {
+        if (submitBtn) submitBtn.disabled = false;
       }
     });
+
     root.querySelectorAll('[data-toggle-apk-pub]').forEach((b) => {
       b.addEventListener('click', async () => {
         const a = state.apks.find((x) => x.id === Number(b.getAttribute('data-toggle-apk-pub')));
         await api(`/api/admin/apks/${a.id}`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ published: !a.published })
+          body: JSON.stringify({ published: !a.published, is_latest: !a.published ? true : false })
         });
         await loadTabData('apks');
         render();
-        showToast('APK publish state updated.');
+        showToast(!a.published ? `Published v${a.version} to Client Portal!` : `Unpublished v${a.version}.`);
       });
     });
+
     root.querySelectorAll('[data-latest-apk]').forEach((b) => {
       b.addEventListener('click', async () => {
         await api(`/api/admin/apks/${b.getAttribute('data-latest-apk')}`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ is_latest: true })
+          body: JSON.stringify({ is_latest: true, published: true })
         });
         await loadTabData('apks');
         render();
-        showToast('Updated latest APK release.');
+        showToast('Updated latest published APK release.');
       });
     });
+
+    root.querySelectorAll('[data-edit-apk]').forEach((b) => {
+      b.addEventListener('click', () => {
+        const a = state.apks.find((x) => x.id === Number(b.getAttribute('data-edit-apk')));
+        state.editingApk = a ? { ...a } : null;
+        render();
+      });
+    });
+
+    document.getElementById('apk-edit-cancel')?.addEventListener('click', () => {
+      state.editingApk = null;
+      render();
+    });
+
+    document.getElementById('apk-edit-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (!state.editingApk) return;
+      try {
+        await api(`/api/admin/apks/${state.editingApk.id}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            app_name: document.getElementById('edit-apk-app-name').value.trim(),
+            release_title: document.getElementById('edit-apk-title').value.trim(),
+            version: document.getElementById('edit-apk-version').value.trim(),
+            version_code: Number(document.getElementById('edit-apk-code').value),
+            description: document.getElementById('edit-apk-desc').value.trim(),
+            release_notes: document.getElementById('edit-apk-notes').value.trim(),
+            published: document.getElementById('edit-apk-pub').checked,
+            is_latest: document.getElementById('edit-apk-latest').checked
+          })
+        });
+        state.editingApk = null;
+        await loadTabData('apks');
+        render();
+        showToast('Release details updated.');
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+
+    let replaceTargetId = null;
+    const replaceInput = document.getElementById('apk-replace-file');
+    root.querySelectorAll('[data-replace-apk]').forEach((b) => {
+      b.addEventListener('click', () => {
+        replaceTargetId = Number(b.getAttribute('data-replace-apk'));
+        if (replaceInput) {
+          replaceInput.value = '';
+          replaceInput.click();
+        }
+      });
+    });
+    replaceInput?.addEventListener('change', async () => {
+      const f = replaceInput.files?.[0];
+      if (!f || !replaceTargetId) return;
+      if (!f.name.toLowerCase().endsWith('.apk')) {
+        showToast('Only .apk files are allowed.');
+        return;
+      }
+      const target = state.apks.find((x) => x.id === replaceTargetId);
+      const ok = await askConfirm(`Replace the APK binary for v${target?.version || replaceTargetId} with "${f.name}"? The previous APK file will be overwritten.`);
+      if (!ok) return;
+      try {
+        const fd = new FormData();
+        fd.append('apk', f);
+        await uploadWithProgress(`/api/admin/apks/${replaceTargetId}/replace`, fd);
+        await loadTabData('apks');
+        render();
+        showToast('APK binary replaced successfully.');
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+
     root.querySelectorAll('[data-del-apk]').forEach((b) => {
       b.addEventListener('click', async () => {
         if (!await askConfirm('Delete this APK release file permanently?')) return;

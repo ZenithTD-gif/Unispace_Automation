@@ -539,22 +539,96 @@ window.SMART_HOME_PAGES = (function () {
     `;
   }
 
+  function formatApkSize(bytes) {
+    const n = Number(bytes || 0);
+    if (!n) return '';
+    if (n >= 1048576) return `${(n / 1048576).toFixed(2)} MB`;
+    return `${Math.max(1, Math.round(n / 1024))} KB`;
+  }
+
+  function renderDownloadApplicationCard(apk) {
+    if (!apk) {
+      return `
+        <div class="panel-3d card-pad" style="display:grid;gap:12px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;">
+            <span class="eyebrow-3d">Download Application</span>
+            <span class="badge-3d">Android APK</span>
+          </div>
+          <h2 class="card-title" style="margin:4px 0 0;">UniSpace Automation Mobile App</h2>
+          <p class="card-text" style="margin:0;font-weight:600;">Application is currently unavailable. Please check back later.</p>
+        </div>
+      `;
+    }
+    const sizeText = formatApkSize(apk.file_size);
+    const dateText = apk.uploaded_at ? String(apk.uploaded_at).slice(0, 10) : '';
+    const appName = apk.app_name || 'UniSpace Automation';
+    const filename = `UniSpaceAutomation-v${apk.version}.apk`;
+    return `
+      <div class="panel-3d card-pad" style="display:grid;gap:14px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:14px;flex-wrap:wrap;">
+          <div style="display:flex;align-items:center;gap:14px;">
+            <span class="brand-mark" style="width:52px;height:52px;font-size:1.15rem;border-radius:16px;">UA</span>
+            <div>
+              <span class="eyebrow-3d">Download Application</span>
+              <h2 class="card-title" style="margin:6px 0 2px;">${esc(appName)}</h2>
+              ${apk.release_title ? `<div class="card-text" style="font-size:0.86rem;margin:0;">${esc(apk.release_title)}</div>` : ''}
+            </div>
+          </div>
+          <span class="badge-3d">Latest v${esc(apk.version)}</span>
+        </div>
+
+        <div style="display:flex;flex-wrap:wrap;gap:8px;">
+          <span class="badge-3d">Version v${esc(apk.version)}</span>
+          <span class="badge-3d">Code ${esc(apk.version_code || 1)}</span>
+          ${sizeText ? `<span class="badge-3d">Size: ${esc(sizeText)}</span>` : ''}
+          ${dateText ? `<span class="badge-3d">Released: ${esc(dateText)}</span>` : ''}
+        </div>
+
+        ${apk.release_notes || apk.description ? `
+          <div style="padding:12px 14px;border-radius:14px;background:rgba(255,255,255,0.42);border:1px solid rgba(57,127,168,0.16);">
+            <strong style="font-size:0.86rem;">What's New</strong>
+            <p class="card-text" style="margin:6px 0 0;font-size:0.88rem;white-space:pre-line;">${esc(apk.release_notes || apk.description)}</p>
+          </div>
+        ` : ''}
+
+        <div data-apk-dl-progress hidden style="display:grid;gap:6px;">
+          <div style="display:flex;justify-content:space-between;font-size:0.84rem;">
+            <span>Downloading ${esc(filename)}...</span>
+            <strong data-apk-dl-pct>0%</strong>
+          </div>
+          <div style="height:8px;border-radius:999px;background:rgba(57,127,168,0.16);overflow:hidden;">
+            <div data-apk-dl-fill style="height:100%;width:0%;border-radius:999px;background:var(--btn-gradient-primary);transition:width 0.15s ease;"></div>
+          </div>
+        </div>
+        <div data-apk-dl-status class="card-text" hidden style="margin:0;font-size:0.86rem;font-weight:600;"></div>
+
+        <div class="cta-row">
+          <button
+            type="button"
+            class="btn-3d btn-3d-primary"
+            data-apk-download-btn
+            data-download-url="/api/public/apk/latest/download"
+            data-download-filename="${esc(filename)}"
+          >Download Application (v${esc(apk.version)})</button>
+        </div>
+      </div>
+    `;
+  }
+
   function appDownload(site) {
     const apk = site?.latestApk;
-    const sizeText = apk?.file_size
-      ? (apk.file_size >= 1048576
-        ? `${(apk.file_size / 1048576).toFixed(2)} MB`
-        : `${Math.max(1, Math.round(apk.file_size / 1024))} KB`)
-      : '';
+    const sizeText = formatApkSize(apk?.file_size);
     const dateText = apk?.uploaded_at ? String(apk.uploaded_at).slice(0, 10) : '';
+    const appName = apk?.app_name || 'UniSpace Automation';
+    const filename = apk ? `UniSpaceAutomation-v${apk.version}.apk` : '';
     const downloadCta = apk
-      ? `<a class="btn-3d btn-3d-primary" href="/api/public/apk/latest/download" download="UniSpaceAutomation-v${esc(apk.version)}.apk">Download Application (v${esc(apk.version)})</a>`
+      ? `<button type="button" class="btn-3d btn-3d-primary" data-apk-download-btn data-download-url="/api/public/apk/latest/download" data-download-filename="${esc(filename)}">Download Application (v${esc(apk.version)})</button>`
       : '';
 
     return `
       <section class="hero-grid">
         <div>
-          <span class="eyebrow-3d">UniSpace Automation Companion App</span>
+          <span class="eyebrow-3d">${esc(appName)} Companion App</span>
           <h1 class="hero-title" style="font-size:clamp(1.85rem,3.8vw,2.9rem);">All Your Smart Home Controls in One Simple App.</h1>
           <p class="hero-subtitle">
             ${apk && apk.description ? esc(apk.description) : 'Manage supported lights, fans, appliances, scheduled reminders, and personalized lifestyle modes from anywhere using our dedicated Android application.'}
@@ -562,12 +636,23 @@ window.SMART_HOME_PAGES = (function () {
           ${apk ? `
             <div style="display:flex;flex-wrap:wrap;gap:10px;margin-bottom:16px;">
               <span class="badge-3d">Version v${esc(apk.version)}</span>
+              <span class="badge-3d">Code ${esc(apk.version_code || 1)}</span>
               ${sizeText ? `<span class="badge-3d">Size: ${esc(sizeText)}</span>` : ''}
               ${dateText ? `<span class="badge-3d">Released: ${esc(dateText)}</span>` : ''}
             </div>
-            ${apk.release_notes ? `<p class="card-text" style="margin-bottom:18px;"><strong>Release Notes:</strong> ${esc(apk.release_notes)}</p>` : ''}
+            ${apk.release_notes ? `<p class="card-text" style="margin-bottom:18px;"><strong>What's New:</strong> ${esc(apk.release_notes)}</p>` : ''}
+            <div data-apk-dl-progress hidden style="display:grid;gap:6px;margin-bottom:14px;">
+              <div style="display:flex;justify-content:space-between;font-size:0.84rem;">
+                <span>Downloading ${esc(filename)}...</span>
+                <strong data-apk-dl-pct>0%</strong>
+              </div>
+              <div style="height:8px;border-radius:999px;background:rgba(57,127,168,0.16);overflow:hidden;">
+                <div data-apk-dl-fill style="height:100%;width:0%;border-radius:999px;background:var(--btn-gradient-primary);transition:width 0.15s ease;"></div>
+              </div>
+            </div>
+            <div data-apk-dl-status class="card-text" hidden style="margin-bottom:14px;font-size:0.86rem;font-weight:600;"></div>
           ` : `
-            <p class="card-text" style="margin-bottom:18px;font-weight:600;">Application download is temporarily unavailable. Please check again later.</p>
+            <p class="card-text" style="margin-bottom:18px;font-weight:600;">Application is currently unavailable. Please check back later.</p>
           `}
           <div class="cta-row">
             ${downloadCta}
@@ -617,16 +702,9 @@ window.SMART_HOME_PAGES = (function () {
               <span class="badge-3d">Installation Overview</span>
               <h2 class="card-title">Your Smart Home Profile</h2>
               <p class="card-text">${esc(a.installation_details || 'Your customized room and lifestyle setup details will appear here once finalized by our engineering team.')}</p>
-              ${apk ? `
-                <div style="margin-top:6px;padding-top:12px;border-top:1px solid rgba(57,127,168,0.16);display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
-                  <div>
-                    <strong>Companion Android App v${esc(apk.version)}</strong>
-                    <div class="card-text" style="font-size:0.84rem;margin:2px 0 0;">${esc(apk.description || 'Latest verified client release')}</div>
-                  </div>
-                  <a class="btn-3d btn-3d-primary" href="/api/public/apk/download/${apk.id}">Download APK</a>
-                </div>
-              ` : ''}
             </div>
+            ${renderDownloadApplicationCard(apk)}
+          </div>
 
             <div class="panel-3d card-pad" style="display:grid;gap:12px;">
               <span class="badge-3d">Priority Support</span>

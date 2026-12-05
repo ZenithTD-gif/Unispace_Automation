@@ -9,6 +9,7 @@ import hashlib
 import hmac
 import http.cookies
 import http.server
+import io
 import json
 import mimetypes
 import os
@@ -19,6 +20,7 @@ import sqlite3
 import sys
 import time
 import urllib.parse
+import zipfile
 from email.parser import BytesParser
 from email.policy import default as email_default_policy
 
@@ -228,14 +230,19 @@ def init_db() -> None:
 
         CREATE TABLE IF NOT EXISTS apk_releases (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
+            app_name TEXT NOT NULL DEFAULT 'UniSpace Automation',
             version TEXT NOT NULL,
+            version_code INTEGER NOT NULL DEFAULT 1,
+            release_title TEXT NOT NULL DEFAULT '',
             description TEXT NOT NULL DEFAULT '',
             release_notes TEXT NOT NULL DEFAULT '',
             filename TEXT NOT NULL,
             file_size INTEGER NOT NULL DEFAULT 0,
+            download_count INTEGER NOT NULL DEFAULT 0,
             is_latest INTEGER NOT NULL DEFAULT 0,
             published INTEGER NOT NULL DEFAULT 0,
-            uploaded_at TEXT NOT NULL
+            uploaded_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL DEFAULT ''
         );
 
         CREATE TABLE IF NOT EXISTS support_requests (
@@ -279,6 +286,18 @@ def init_db() -> None:
         );
         """)
         ts = now_iso()
+        existing_apk_cols = {
+            r[1] for r in conn.execute("PRAGMA table_info(apk_releases)").fetchall()
+        }
+        for col_name, col_def in [
+            ("app_name", "TEXT NOT NULL DEFAULT 'UniSpace Automation'"),
+            ("version_code", "INTEGER NOT NULL DEFAULT 1"),
+            ("release_title", "TEXT NOT NULL DEFAULT ''"),
+            ("download_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("updated_at", "TEXT NOT NULL DEFAULT ''"),
+        ]:
+            if col_name not in existing_apk_cols:
+                conn.execute(f"ALTER TABLE apk_releases ADD COLUMN {col_name} {col_def}")
         for k, v in DEFAULT_SITE_CONTENT.items():
             conn.execute(
                 """
@@ -384,6 +403,15 @@ class AetherisHandler(http.server.SimpleHTTPRequestHandler):
         conn.close()
         return row
 
+    def require_apk_admin(self) -> sqlite3.Row | None:
+        row = self.require_admin()
+        if not row:
+            return None
+        if str(row["role"]).lower() not in ("owner", "admin"):
+            self.send_json(403, {"success": False, "error": "Owner or Admin privileges required for Application Management"})
+            return None
+        return row
+
     def get_client_session_token(self) -> str | None:
         cookie_hdr = self.headers.get("Cookie", "")
         if cookie_hdr:
@@ -474,8 +502,13 @@ class AetherisHandler(http.server.SimpleHTTPRequestHandler):
                 self.handle_admin_list("quotations", "id DESC")
             return
         if path == "/api/admin/apks":
-            if self.require_admin():
+            if self.require_apk_admin():
                 self.send_json(200, {"success": True, "data": self.load_apk_releases_list()})
+            return
+        m = re.match(r"^/api/admin/apks/(\d+)/download$", path)
+        if m:
+            if self.require_apk_admin():
+                self.handle_admin_download_apk(int(m.group(1)))
             return
         if path == "/api/admin/support":
             if self.require_admin():
@@ -528,8 +561,13 @@ class AetherisHandler(http.server.SimpleHTTPRequestHandler):
                 self.handle_admin_save_quotation()
             return
         if path == "/api/admin/apks":
-            if self.require_admin():
+            if self.require_apk_admin():
                 self.handle_admin_upload_apk()
+            return
+        m = re.match(r"^/api/admin/apks/(\d+)/replace$", path)
+        if m:
+            if self.require_apk_admin():
+                self.handle_admin_replace_apk(int(m.group(1)))
             return
         if path == "/api/admin/media":
             if self.require_admin():
@@ -561,7 +599,8 @@ class AetherisHandler(http.server.SimpleHTTPRequestHandler):
 
     def do_PUT(self):
         path = urllib.parse.urlparse(self.path).path
-        if not self.require_admin():
+        admin = self.require_admin()
+        if not admin:
             return
 
         if path == "/api/admin/content":
@@ -590,6 +629,9 @@ class AetherisHandler(http.server.SimpleHTTPRequestHandler):
 
         m = re.match(r"^/api/admin/apks/(\d+)$", path)
         if m:
+            if str(admin["role"]).lower() not in ("owner", "admin"):
+                self.send_json(403, {"success": False, "error": "Owner or Admin privileges required for Application Management"})
+                return
             self.handle_admin_update_apk(int(m.group(1)))
             return
 
@@ -607,7 +649,8 @@ class AetherisHandler(http.server.SimpleHTTPRequestHandler):
 
     def do_DELETE(self):
         path = urllib.parse.urlparse(self.path).path
-        if not self.require_admin():
+        admin = self.require_admin()
+        if not admin:
             return
 
         for prefix, table in [
@@ -621,6 +664,9 @@ class AetherisHandler(http.server.SimpleHTTPRequestHandler):
         ]:
             m = re.match(rf"^/api/admin/{prefix}/(\d+)$", path)
             if m:
+                if table == "apk_releases" and str(admin["role"]).lower() not in ("owner", "admin"):
+                    self.send_json(403, {"success": False, "error": "Owner or Admin privileges required for Application Management"})
+                    return
                 item_id = int(m.group(1))
                 conn = get_db()
                 with conn:
@@ -645,33 +691,124 @@ class AetherisHandler(http.server.SimpleHTTPRequestHandler):
         self.send_json(404, {"success": False, "error": "Endpoint not found"})
 
     # ---------- APK Release Storage Helpers ----------
+    def normalize_apk_row(self, r: dict) -> dict:
+        row = dict(r)
+        version = str(row.get("version", "")).strip()
+        row["id"] = int(row.get("id", 0))
+        row["app_name"] = str(row.get("app_name") or "UniSpace Automation").strip()
+        row["version"] = version
+        row["version_code"] = int(row.get("version_code") or 1)
+        row["release_title"] = str(row.get("release_title") or (f"v{version} Release" if version else "")).strip()
+        row["description"] = str(row.get("description") or "").strip()
+        row["release_notes"] = str(row.get("release_notes") or "").strip()
+        row["filename"] = str(row.get("filename") or "").strip()
+        row["file_size"] = int(row.get("file_size") or 0)
+        row["download_count"] = int(row.get("download_count") or 0)
+        row["is_latest"] = 1 if row.get("is_latest") else 0
+        row["published"] = 1 if row.get("published") else 0
+        row["uploaded_at"] = str(row.get("uploaded_at") or "")
+        row["updated_at"] = str(row.get("updated_at") or row.get("uploaded_at") or "")
+        return row
+
+    def validate_apk_bytes(self, orig_name: str, data: bytes) -> tuple[bool, str]:
+        if not orig_name.lower().endswith(".apk"):
+            return False, "Invalid file extension. Only .apk files are allowed."
+        if len(data) < 4 or data[:2] != b"PK":
+            return False, "Invalid APK content. File is not a valid ZIP/APK archive."
+        if len(data) > 100 * 1024 * 1024:
+            return False, "APK file exceeds the 100 MB limit."
+        try:
+            with zipfile.ZipFile(io.BytesIO(data)) as zf:
+                names = zf.namelist()
+                if "AndroidManifest.xml" not in names:
+                    return False, "Invalid APK archive: AndroidManifest.xml is missing."
+        except Exception:
+            return False, "Corrupt or invalid APK archive."
+        return True, ""
+
     def load_apk_releases_list(self) -> list[dict]:
         if SUPABASE_CONFIG.is_configured():
             try:
                 raw = SUPABASE_CLIENT.storage_download(SUPABASE_CONFIG.bucket_apk, "releases.json")
                 data = json.loads(raw.decode("utf-8"))
                 if isinstance(data, list):
-                    return sorted(data, key=lambda r: int(r.get("id", 0)), reverse=True)
+                    normalized = [self.normalize_apk_row(r) for r in data]
+                    return sorted(normalized, key=lambda r: int(r.get("id", 0)), reverse=True)
             except Exception:
                 pass
         conn = get_db()
-        rows = [dict(r) for r in conn.execute("SELECT * FROM apk_releases ORDER BY id DESC").fetchall()]
+        rows = [self.normalize_apk_row(dict(r)) for r in conn.execute("SELECT * FROM apk_releases ORDER BY id DESC").fetchall()]
         conn.close()
         return rows
 
     def save_apk_manifest(self, rows: list[dict]) -> None:
         if not SUPABASE_CONFIG.is_configured():
             return
+        normalized = [self.normalize_apk_row(r) for r in rows]
         SUPABASE_CLIENT.storage_upload(
             SUPABASE_CONFIG.bucket_apk,
             "releases.json",
-            json.dumps(rows, indent=2).encode("utf-8"),
+            json.dumps(normalized, indent=2).encode("utf-8"),
             content_type="application/json",
         )
 
+    def increment_apk_download_count(self, apk_id: int) -> None:
+        try:
+            conn = get_db()
+            with conn:
+                conn.execute("UPDATE apk_releases SET download_count = COALESCE(download_count, 0) + 1 WHERE id = ?", (apk_id,))
+            conn.close()
+        except Exception:
+            pass
+        if SUPABASE_CONFIG.is_configured():
+            try:
+                rows = self.load_apk_releases_list()
+                changed = False
+                for r in rows:
+                    if int(r.get("id", 0)) == apk_id:
+                        r["download_count"] = int(r.get("download_count", 0)) + 1
+                        changed = True
+                        break
+                if changed:
+                    self.save_apk_manifest(rows)
+            except Exception:
+                pass
+
+    def serve_apk_row(self, row: dict) -> None:
+        download_name = f'UniSpaceAutomation-v{row["version"]}.apk'
+        fpath = APK_DIR / row["filename"]
+        if fpath.exists():
+            data = fpath.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/vnd.android.package-archive")
+            self.send_header("Content-Disposition", f'attachment; filename="{download_name}"')
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+            return
+
+        if SUPABASE_CONFIG.is_configured():
+            public_url = SUPABASE_CLIENT.storage_public_url(
+                SUPABASE_CONFIG.bucket_apk,
+                row["filename"],
+                download_filename=download_name,
+            )
+            self.send_response(302)
+            self.send_header("Location", public_url)
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            return
+
+        self.send_json(404, {"success": False, "error": "Application is currently unavailable. Please check back later."})
+
     def get_latest_published_apk(self) -> dict | None:
-        for r in self.load_apk_releases_list():
+        rows = self.load_apk_releases_list()
+        for r in rows:
             if r.get("published") and r.get("is_latest"):
+                return r
+        for r in rows:
+            if r.get("published"):
                 return r
         return None
 
@@ -712,37 +849,21 @@ class AetherisHandler(http.server.SimpleHTTPRequestHandler):
         if apk_id is not None:
             row = next((r for r in rows if int(r.get("id", 0)) == apk_id and r.get("published")), None)
         else:
-            row = next((r for r in rows if r.get("published") and r.get("is_latest")), None)
+            row = self.get_latest_published_apk()
         if not row:
-            self.send_json(404, {"success": False, "error": "Application download is temporarily unavailable. Please check again later."})
+            self.send_json(404, {"success": False, "error": "Application is currently unavailable. Please check back later."})
             return
 
-        download_name = f'UniSpaceAutomation-v{row["version"]}.apk'
-        fpath = APK_DIR / row["filename"]
-        if fpath.exists():
-            data = fpath.read_bytes()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/vnd.android.package-archive")
-            self.send_header("Content-Disposition", f'attachment; filename="{download_name}"')
-            self.send_header("Content-Length", str(len(data)))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(data)
-            return
+        self.increment_apk_download_count(int(row["id"]))
+        self.serve_apk_row(row)
 
-        if SUPABASE_CONFIG.is_configured():
-            public_url = SUPABASE_CLIENT.storage_public_url(
-                SUPABASE_CONFIG.bucket_apk,
-                row["filename"],
-                download_filename=download_name,
-            )
-            self.send_response(302)
-            self.send_header("Location", public_url)
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
+    def handle_admin_download_apk(self, apk_id: int):
+        rows = self.load_apk_releases_list()
+        row = next((r for r in rows if int(r.get("id", 0)) == apk_id), None)
+        if not row:
+            self.send_json(404, {"success": False, "error": "Release not found"})
             return
-
-        self.send_json(404, {"success": False, "error": "Application download is temporarily unavailable. Please check again later."})
+        self.serve_apk_row(row)
 
     def handle_public_create_inquiry(self):
         body = self.read_json_body()
@@ -1203,22 +1324,40 @@ class AetherisHandler(http.server.SimpleHTTPRequestHandler):
             return
         fields, files = parsed
         apk_file = files.get("apk")
+        app_name = fields.get("app_name", "UniSpace Automation").strip() or "UniSpace Automation"
         version = fields.get("version", "").strip()
-        if not apk_file or not version:
-            self.send_json(400, {"success": False, "error": "Version and .apk file are required"})
+        try:
+            version_code = int(fields.get("version_code", "1").strip() or "1")
+        except ValueError:
+            self.send_json(400, {"success": False, "error": "Version Code must be an integer"})
             return
+        if version_code < 1:
+            self.send_json(400, {"success": False, "error": "Version Code must be at least 1"})
+            return
+        release_title = fields.get("release_title", "").strip() or f"v{version} Release"
+        if not apk_file or not version:
+            self.send_json(400, {"success": False, "error": "Version Name and .apk file are required"})
+            return
+
         orig_name = apk_file["filename"]
         data = apk_file["data"]
-        if not orig_name.lower().endswith(".apk") or len(data) < 4 or data[:2] != b"PK":
-            self.send_json(400, {"success": False, "error": "Invalid APK file. Must be a valid .apk archive."})
+        ok, err_msg = self.validate_apk_bytes(orig_name, data)
+        if not ok:
+            self.send_json(400, {"success": False, "error": err_msg})
+            return
+
+        existing = self.load_apk_releases_list()
+        if any(r.get("version", "").lower() == version.lower() and int(r.get("version_code", 0)) == version_code for r in existing):
+            self.send_json(409, {"success": False, "error": f"Duplicate release: v{version} (code {version_code}) already exists."})
             return
 
         safe_ver = re.sub(r"[^a-zA-Z0-9._-]", "_", version)
         stored_name = f"unispace-automation-{safe_ver}-{int(time.time())}.apk"
         (APK_DIR / stored_name).write_bytes(data)
 
-        is_latest = 1 if fields.get("is_latest", "true").lower() == "true" else 0
         published = 1 if fields.get("published", "true").lower() == "true" else 0
+        requested_latest = 1 if fields.get("is_latest", "true").lower() == "true" else 0
+        is_latest = 1 if (published and requested_latest) else 0
         ts = now_iso()
 
         manifest_id = None
@@ -1229,22 +1368,26 @@ class AetherisHandler(http.server.SimpleHTTPRequestHandler):
                 data,
                 content_type="application/vnd.android.package-archive",
             )
-            existing = self.load_apk_releases_list()
             if is_latest:
                 for item in existing:
                     item["is_latest"] = 0
             manifest_id = max([int(item.get("id", 0)) for item in existing], default=0) + 1
-            new_row = {
+            new_row = self.normalize_apk_row({
                 "id": manifest_id,
+                "app_name": app_name,
                 "version": version,
+                "version_code": version_code,
+                "release_title": release_title,
                 "description": fields.get("description", "").strip(),
                 "release_notes": fields.get("release_notes", "").strip(),
                 "filename": stored_name,
                 "file_size": len(data),
+                "download_count": 0,
                 "is_latest": is_latest,
                 "published": published,
                 "uploaded_at": ts,
-            }
+                "updated_at": ts,
+            })
             self.save_apk_manifest([new_row] + existing)
 
         conn = get_db()
@@ -1253,11 +1396,14 @@ class AetherisHandler(http.server.SimpleHTTPRequestHandler):
                 conn.execute("UPDATE apk_releases SET is_latest = 0")
             cur = conn.execute(
                 """
-                INSERT INTO apk_releases (version, description, release_notes, filename, file_size, is_latest, published, uploaded_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO apk_releases (app_name, version, version_code, release_title, description, release_notes, filename, file_size, download_count, is_latest, published, uploaded_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
                 """,
                 (
+                    app_name,
                     version,
+                    version_code,
+                    release_title,
                     fields.get("description", "").strip(),
                     fields.get("release_notes", "").strip(),
                     stored_name,
@@ -1265,11 +1411,74 @@ class AetherisHandler(http.server.SimpleHTTPRequestHandler):
                     is_latest,
                     published,
                     ts,
+                    ts,
                 ),
             )
             new_id = manifest_id if manifest_id is not None else cur.lastrowid
         conn.close()
         self.send_json(201, {"success": True, "data": {"id": new_id, "filename": stored_name, "size": len(data)}})
+
+    def handle_admin_replace_apk(self, apk_id: int):
+        parsed = self.parse_multipart()
+        if not parsed:
+            self.send_json(400, {"success": False, "error": "Multipart form data with APK file is required"})
+            return
+        _, files = parsed
+        apk_file = files.get("apk")
+        if not apk_file:
+            self.send_json(400, {"success": False, "error": "Replacement .apk file is required"})
+            return
+        rows = self.load_apk_releases_list()
+        target = next((r for r in rows if int(r.get("id", 0)) == apk_id), None)
+        if not target:
+            self.send_json(404, {"success": False, "error": "Release not found"})
+            return
+
+        orig_name = apk_file["filename"]
+        data = apk_file["data"]
+        ok, err_msg = self.validate_apk_bytes(orig_name, data)
+        if not ok:
+            self.send_json(400, {"success": False, "error": err_msg})
+            return
+
+        old_filename = target.get("filename", "")
+        safe_ver = re.sub(r"[^a-zA-Z0-9._-]", "_", target["version"])
+        new_filename = f"unispace-automation-{safe_ver}-{int(time.time())}.apk"
+        (APK_DIR / new_filename).write_bytes(data)
+        ts = now_iso()
+
+        if SUPABASE_CONFIG.is_configured():
+            SUPABASE_CLIENT.storage_upload(
+                SUPABASE_CONFIG.bucket_apk,
+                new_filename,
+                data,
+                content_type="application/vnd.android.package-archive",
+            )
+            if old_filename and old_filename != new_filename:
+                try:
+                    SUPABASE_CLIENT.storage_delete(SUPABASE_CONFIG.bucket_apk, old_filename)
+                except Exception:
+                    pass
+            for r in rows:
+                if int(r.get("id", 0)) == apk_id:
+                    r["filename"] = new_filename
+                    r["file_size"] = len(data)
+                    r["updated_at"] = ts
+            self.save_apk_manifest(rows)
+
+        if old_filename and old_filename != new_filename:
+            old_path = APK_DIR / old_filename
+            if old_path.exists():
+                old_path.unlink()
+
+        conn = get_db()
+        with conn:
+            conn.execute(
+                "UPDATE apk_releases SET filename = ?, file_size = ?, updated_at = ? WHERE id = ?",
+                (new_filename, len(data), ts, apk_id),
+            )
+        conn.close()
+        self.send_json(200, {"success": True, "data": {"id": apk_id, "filename": new_filename, "file_size": len(data)}})
 
     def handle_admin_update_apk(self, apk_id: int):
         body = self.read_json_body()
@@ -1281,17 +1490,55 @@ class AetherisHandler(http.server.SimpleHTTPRequestHandler):
         if not target:
             self.send_json(404, {"success": False, "error": "Release not found"})
             return
-        is_latest = 1 if body.get("is_latest", target["is_latest"]) else 0
+
+        app_name = str(body.get("app_name", target.get("app_name", "UniSpace Automation"))).strip() or "UniSpace Automation"
+        version = str(body.get("version", target.get("version", ""))).strip()
+        try:
+            version_code = int(body.get("version_code", target.get("version_code", 1)))
+        except (TypeError, ValueError):
+            self.send_json(400, {"success": False, "error": "Version Code must be an integer"})
+            return
+        if not version or version_code < 1:
+            self.send_json(400, {"success": False, "error": "Valid Version Name and Version Code are required"})
+            return
+
+        if any(
+            int(r.get("id", 0)) != apk_id
+            and r.get("version", "").lower() == version.lower()
+            and int(r.get("version_code", 0)) == version_code
+            for r in rows
+        ):
+            self.send_json(409, {"success": False, "error": f"Duplicate release: v{version} (code {version_code}) already exists."})
+            return
+
         published = 1 if body.get("published", target["published"]) else 0
+        requested_latest = 1 if body.get("is_latest", target["is_latest"]) else 0
+        if not published:
+            is_latest = 0
+        elif body.get("published") is True and not any(int(r.get("id", 0)) != apk_id and r.get("published") and r.get("is_latest") for r in rows):
+            is_latest = 1
+        else:
+            is_latest = requested_latest
+
+        release_title = str(body.get("release_title", target.get("release_title", ""))).strip()
+        description = str(body.get("description", target.get("description", ""))).strip()
+        release_notes = str(body.get("release_notes", target.get("release_notes", ""))).strip()
+        ts = now_iso()
+
         if SUPABASE_CONFIG.is_configured():
             for r in rows:
                 if is_latest:
                     r["is_latest"] = 0
                 if int(r.get("id", 0)) == apk_id:
+                    r["app_name"] = app_name
+                    r["version"] = version
+                    r["version_code"] = version_code
+                    r["release_title"] = release_title
                     r["is_latest"] = is_latest
                     r["published"] = published
-                    r["description"] = str(body.get("description", r.get("description", "")))
-                    r["release_notes"] = str(body.get("release_notes", r.get("release_notes", "")))
+                    r["description"] = description
+                    r["release_notes"] = release_notes
+                    r["updated_at"] = ts
             self.save_apk_manifest(rows)
 
         conn = get_db()
@@ -1299,14 +1546,13 @@ class AetherisHandler(http.server.SimpleHTTPRequestHandler):
             if is_latest:
                 conn.execute("UPDATE apk_releases SET is_latest = 0")
             conn.execute(
-                "UPDATE apk_releases SET is_latest = ?, published = ?, description = ?, release_notes = ? WHERE id = ?",
-                (
-                    is_latest,
-                    published,
-                    str(body.get("description", target.get("description", ""))),
-                    str(body.get("release_notes", target.get("release_notes", ""))),
-                    apk_id,
-                ),
+                """
+                UPDATE apk_releases
+                SET app_name = ?, version = ?, version_code = ?, release_title = ?,
+                    is_latest = ?, published = ?, description = ?, release_notes = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (app_name, version, version_code, release_title, is_latest, published, description, release_notes, ts, apk_id),
             )
         conn.close()
         self.send_json(200, {"success": True})
