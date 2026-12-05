@@ -105,11 +105,11 @@ class WebsiteSupabaseClient:
     ) -> tuple[int, Any]:
         self._require_configured(require_service_role=use_service_role)
         api_key = self.config.service_role_key if use_service_role else self.config.anon_key
-        auth_token = bearer_token or api_key
-        req_headers = {
-            "apikey": api_key,
-            "Authorization": f"Bearer {auth_token}",
-        }
+        req_headers: dict[str, str] = {"apikey": api_key}
+        if bearer_token:
+            req_headers["Authorization"] = f"Bearer {bearer_token}"
+        elif api_key.startswith("eyJ"):
+            req_headers["Authorization"] = f"Bearer {api_key}"
         if headers:
             req_headers.update(headers)
         req = urllib.request.Request(
@@ -266,6 +266,31 @@ class WebsiteSupabaseClient:
         signed = resp.get("signedURL") or ""
         return f"{self.config.url}/storage/v1{signed}" if signed.startswith("/") else signed
 
-    def storage_public_url(self, bucket: str, object_path: str) -> str:
+    def storage_public_url(self, bucket: str, object_path: str, download_filename: str | None = None) -> str:
         safe_path = urllib.parse.quote(object_path.lstrip("/"))
-        return f"{self.config.url}/storage/v1/object/public/{urllib.parse.quote(bucket)}/{safe_path}"
+        base = f"{self.config.url}/storage/v1/object/public/{urllib.parse.quote(bucket)}/{safe_path}"
+        if download_filename:
+            return f"{base}?{urllib.parse.urlencode({'download': download_filename})}"
+        return base
+
+    def storage_download(self, bucket: str, object_path: str) -> bytes:
+        self._require_configured(require_service_role=True)
+        safe_path = urllib.parse.quote(object_path.lstrip("/"))
+        req = urllib.request.Request(
+            f"{self.config.url}/storage/v1/object/{urllib.parse.quote(bucket)}/{safe_path}",
+            headers={"apikey": self.config.service_role_key},
+            method="GET",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                return resp.read()
+        except urllib.error.HTTPError as err:
+            raise SupabaseClientError(err.code, f"Storage download failed ({err.code})")
+
+    def storage_delete(self, bucket: str, object_path: str) -> None:
+        safe_path = urllib.parse.quote(object_path.lstrip("/"))
+        self._request(
+            "DELETE",
+            f"/storage/v1/object/{urllib.parse.quote(bucket)}/{safe_path}",
+            use_service_role=True,
+        )

@@ -541,19 +541,34 @@ window.SMART_HOME_PAGES = (function () {
 
   function appDownload(site) {
     const apk = site?.latestApk;
+    const sizeText = apk?.file_size
+      ? (apk.file_size >= 1048576
+        ? `${(apk.file_size / 1048576).toFixed(2)} MB`
+        : `${Math.max(1, Math.round(apk.file_size / 1024))} KB`)
+      : '';
+    const dateText = apk?.uploaded_at ? String(apk.uploaded_at).slice(0, 10) : '';
     const downloadCta = apk
-      ? `<a class="btn-3d btn-3d-primary" href="/api/public/apk/latest/download">Download Android APK (v${esc(apk.version)})</a>`
-      : `<button type="button" class="btn-3d btn-3d-primary" data-toast="No published APK release is currently uploaded in the Admin Portal.">Download Android APK</button>`;
+      ? `<a class="btn-3d btn-3d-primary" href="/api/public/apk/latest/download" download="UniSpaceAutomation-v${esc(apk.version)}.apk">Download Application (v${esc(apk.version)})</a>`
+      : '';
 
     return `
       <section class="hero-grid">
         <div>
-          <span class="eyebrow-3d">Dedicated Android Application</span>
+          <span class="eyebrow-3d">UniSpace Automation Companion App</span>
           <h1 class="hero-title" style="font-size:clamp(1.85rem,3.8vw,2.9rem);">All Your Smart Home Controls in One Simple App.</h1>
           <p class="hero-subtitle">
             ${apk && apk.description ? esc(apk.description) : 'Manage supported lights, fans, appliances, scheduled reminders, and personalized lifestyle modes from anywhere using our dedicated Android application.'}
           </p>
-          ${apk && apk.release_notes ? `<p class="card-text" style="margin-bottom:18px;"><strong>Release Notes (v${esc(apk.version)}):</strong> ${esc(apk.release_notes)}</p>` : ''}
+          ${apk ? `
+            <div style="display:flex;flex-wrap:wrap;gap:10px;margin-bottom:16px;">
+              <span class="badge-3d">Version v${esc(apk.version)}</span>
+              ${sizeText ? `<span class="badge-3d">Size: ${esc(sizeText)}</span>` : ''}
+              ${dateText ? `<span class="badge-3d">Released: ${esc(dateText)}</span>` : ''}
+            </div>
+            ${apk.release_notes ? `<p class="card-text" style="margin-bottom:18px;"><strong>Release Notes:</strong> ${esc(apk.release_notes)}</p>` : ''}
+          ` : `
+            <p class="card-text" style="margin-bottom:18px;font-weight:600;">Application download is temporarily unavailable. Please check again later.</p>
+          `}
           <div class="cta-row">
             ${downloadCta}
             <a class="btn-3d btn-3d-secondary" href="#/client-portal" data-route="client-portal">Open Client Portal</a>
