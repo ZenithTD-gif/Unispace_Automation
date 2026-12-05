@@ -1,0 +1,32 @@
+# Environment & Secrets (keep .env.example)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Local SQLite database & user uploads
+data/
+uploads/
+*.db
+*.sqlite
+*.sqlite3
+
+# Python & Node build artifacts
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+node_modules/
+.next/
+dist/
+build/
+coverage/
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/

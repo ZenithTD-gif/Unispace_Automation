@@ -1,0 +1,53 @@
+:root {
+  /* Deep Black & Charcoal Surfaces */
+  --bg-primary: #050608;
+  --bg-secondary: #0A0D12;
+  --bg-section: #0E131B;
+  --card-bg: #111923;
+  --card-elevated: #151F2B;
+  --input-bg: #080D14;
+
+  /* Strategic Accent Colors */
+  --electric-blue: #168BFF;
+  --electric-blue-bright: #38BDF8;
+  --cherry-red: #C2183A;
+  --cherry-red-deep: #9E1233;
+
+  /* High-Contrast Typography */
+  --text-primary: #F5FAFF;
+  --text-secondary: #D8E9F7;
+  --text-muted: #94A3B8;
+
+  /* Borders & Controlled 3D Shadows */
+  --border-default: #243345;
+  --border-input: #263B52;
+  --border-electric: rgba(22, 139, 255, 0.48);
+  --border-cherry: rgba(194, 24, 58, 0.52);
+
+  /* Button Gradients */
+  --btn-gradient-primary: linear-gradient(110deg, #168BFF 0%, #C2183A 100%);
+  --btn-gradient-hover: linear-gradient(110deg, #299BFF 0%, #D91E43 100%);
+  --btn-gradient-cherry: linear-gradient(135deg, #C2183A 0%, #9E1233 100%);
+
+  --shadow-card:
+    inset 0 1px 0 rgba(255, 255, 255, 0.05),
+    0 14px 32px rgba(0, 0, 0, 0.52);
+  --shadow-card-hover:
+    inset 0 1px 0 rgba(255, 255, 255, 0.08),
+    0 18px 38px rgba(0, 0, 0, 0.62),
+    0 0 22px rgba(22, 139, 255, 0.14);
+  --shadow-btn-primary:
+    inset 0 1px 0 rgba(255, 255, 255, 0.34),
+    0 8px 22px rgba(22, 139, 255, 0.26),
+    0 4px 16px rgba(194, 24, 58, 0.22);
+
+  /* Geometry & Motion */
+  --radius-card: 22px;
+  --radius-panel: 26px;
+  --radius-input: 14px;
+  --radius-pill: 999px;
+  --font-sans: "Plus Jakarta Sans", "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, sans-serif;
+  --ease-apple: cubic-bezier(0.22, 1, 0.36, 1);
+  --t-fast: 160ms;
+  --t-med: 260ms;
+}
