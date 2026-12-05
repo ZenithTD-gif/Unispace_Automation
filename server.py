@@ -16,22 +16,29 @@ import pathlib
 import re
 import secrets
 import sqlite3
+import sys
 import time
 import urllib.parse
 from email.parser import BytesParser
 from email.policy import default as email_default_policy
 
+ROOT_DIR = pathlib.Path(__file__).resolve().parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
 from supabase_client import WebsiteSupabaseClient, WebsiteSupabaseConfig, load_website_env
 
-ROOT_DIR = pathlib.Path(__file__).resolve().parent
 load_website_env(ROOT_DIR / ".env")
 SUPABASE_CONFIG = WebsiteSupabaseConfig.from_env()
 SUPABASE_CLIENT = WebsiteSupabaseClient(SUPABASE_CONFIG)
-DATA_DIR = ROOT_DIR / "data"
-UPLOAD_DIR = ROOT_DIR / "uploads"
+
+_IS_VERCEL = bool(os.environ.get("VERCEL") or os.environ.get("VERCEL_ENV"))
+DATA_DIR = pathlib.Path("/tmp/unispace_data") if _IS_VERCEL else (ROOT_DIR / "data")
+UPLOAD_DIR = pathlib.Path("/tmp/unispace_uploads") if _IS_VERCEL else (ROOT_DIR / "uploads")
 APK_DIR = UPLOAD_DIR / "apk"
 MEDIA_DIR = UPLOAD_DIR / "media"
 DB_PATH = DATA_DIR / "aetheris.db"
+_DB_INITIALIZED = False
 
 INQUIRY_STATUSES = [
     "New",
@@ -121,6 +128,8 @@ def verify_password(password: str, stored: str) -> bool:
 
 
 def get_db() -> sqlite3.Connection:
+    if not _DB_INITIALIZED:
+        init_db()
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     APK_DIR.mkdir(parents=True, exist_ok=True)
     MEDIA_DIR.mkdir(parents=True, exist_ok=True)
@@ -131,6 +140,10 @@ def get_db() -> sqlite3.Connection:
 
 
 def init_db() -> None:
+    global _DB_INITIALIZED
+    if _DB_INITIALIZED and DB_PATH.exists():
+        return
+    _DB_INITIALIZED = True
     conn = get_db()
     with conn:
         conn.executescript("""
