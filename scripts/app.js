@@ -301,6 +301,9 @@
       loginView.style.display = 'none';
       forgotBox.removeAttribute('hidden');
       forgotBox.style.display = 'grid';
+      const emailVal = document.getElementById('cp-email')?.value.trim();
+      const fgEmail = document.getElementById('cp-fg-email');
+      if (emailVal && fgEmail) fgEmail.value = emailVal;
     }
 
     function showLoginView() {
@@ -310,6 +313,16 @@
       loginView.removeAttribute('hidden');
       loginView.style.display = 'block';
     }
+
+    mainEl.querySelectorAll('[data-cp-toggle-vis]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const target = document.getElementById(btn.getAttribute('data-cp-toggle-vis'));
+        if (!target) return;
+        const isPwd = target.type === 'password';
+        target.type = isPwd ? 'text' : 'password';
+        btn.textContent = isPwd ? 'Hide' : 'Show';
+      });
+    });
 
     if (toggleForgot) {
       toggleForgot.addEventListener('click', (e) => {
@@ -325,25 +338,33 @@
     }
 
     const forgotForm = document.getElementById('cp-forgot-form');
+    const resetForm = document.getElementById('cp-reset-form');
     if (forgotForm) {
       forgotForm.addEventListener('submit', async (e) => {
         e.preventDefault();
-        const client_id = document.getElementById('cp-fg-client-id').value.trim();
+        const errEl = document.getElementById('cp-fg-error');
+        if (errEl) errEl.hidden = true;
         const email = document.getElementById('cp-fg-email').value.trim();
+        const recovery_code = document.getElementById('cp-fg-code').value.trim();
         try {
-          const res = await fetch('/api/client/forgot-password', {
+          const res = await fetch('/api/client/forgot-password/verify', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ client_id, email })
+            body: JSON.stringify({ email, recovery_code })
           });
           const json = await res.json();
           if (res.ok && json.success) {
-            if (json.data?.resetToken) {
-              document.getElementById('cp-rs-token').value = json.data.resetToken;
+            document.getElementById('cp-rs-token').value = json.data.resetToken;
+            forgotForm.style.display = 'none';
+            if (resetForm) {
+              resetForm.removeAttribute('hidden');
+              resetForm.style.display = 'grid';
             }
-            showToast(json.data?.message || 'Reset token generated. Enter your new password below.');
+            showToast('Recovery code verified. Create your new password below.');
           } else {
-            showToast(json.error || 'Could not process password reset.');
+            const msg = json.error || 'Could not verify recovery code.';
+            if (errEl) { errEl.textContent = msg; errEl.hidden = false; }
+            showToast(msg);
           }
         } catch (_) {
           showToast('Unable to reach server.');
@@ -351,30 +372,67 @@
       });
     }
 
-    const resetForm = document.getElementById('cp-reset-form');
+    const cpPassInput = document.getElementById('cp-rs-password');
+    if (cpPassInput) {
+      cpPassInput.addEventListener('input', () => {
+        const pwd = cpPassInput.value;
+        const score = [pwd.length >= 12, /[A-Z]/.test(pwd), /[a-z]/.test(pwd), /[0-9]/.test(pwd), /[^A-Za-z0-9]/.test(pwd)].filter(Boolean).length;
+        const fill = document.getElementById('cp-strength-fill');
+        const label = document.getElementById('cp-strength-label');
+        const map = [
+          { label: 'Too Weak', color: '#dc2626' },
+          { label: 'Too Weak', color: '#dc2626' },
+          { label: 'Fair', color: '#d97706' },
+          { label: 'Fair', color: '#d97706' },
+          { label: 'Good', color: '#0284c7' },
+          { label: 'Strong', color: '#16a34a' }
+        ];
+        const st = map[score];
+        if (fill) { fill.style.width = `${Math.round((score / 5) * 100)}%`; fill.style.background = st.color; }
+        if (label) { label.textContent = st.label; label.style.color = st.color; }
+      });
+    }
+
     if (resetForm) {
       resetForm.addEventListener('submit', async (e) => {
         e.preventDefault();
-        const payload = {
-          client_id: document.getElementById('cp-fg-client-id').value.trim(),
-          email: document.getElementById('cp-fg-email').value.trim(),
-          reset_token: document.getElementById('cp-rs-token').value.trim(),
-          new_password: document.getElementById('cp-rs-password').value
-        };
+        const errEl = document.getElementById('cp-rs-error');
+        if (errEl) errEl.hidden = true;
+        const new_password = document.getElementById('cp-rs-password').value;
+        const confirm_password = document.getElementById('cp-rs-confirm').value;
+        const valid = new_password.length >= 12 && /[A-Z]/.test(new_password) && /[a-z]/.test(new_password) && /[0-9]/.test(new_password) && /[^A-Za-z0-9]/.test(new_password);
+        if (!valid) {
+          const msg = 'Password must be 12+ characters with uppercase, lowercase, number, and special character.';
+          if (errEl) { errEl.textContent = msg; errEl.hidden = false; }
+          return;
+        }
+        if (new_password !== confirm_password) {
+          const msg = 'Passwords do not match.';
+          if (errEl) { errEl.textContent = msg; errEl.hidden = false; }
+          return;
+        }
         try {
-          const res = await fetch('/api/client/reset-password', {
+          const res = await fetch('/api/client/forgot-password/reset', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload)
+            body: JSON.stringify({
+              reset_token: document.getElementById('cp-rs-token').value.trim(),
+              new_password,
+              confirm_password
+            })
           });
           const json = await res.json();
           if (res.ok && json.success) {
             resetForm.reset();
             forgotForm?.reset();
+            forgotForm.style.display = 'grid';
+            resetForm.style.display = 'none';
             showLoginView();
-            showToast('Password updated. You can now sign in with your new password.');
+            showToast('Password reset successfully. You can now sign in with your new password.');
           } else {
-            showToast(json.error || 'Could not reset password.');
+            const msg = json.error || 'Could not reset password.';
+            if (errEl) { errEl.textContent = msg; errEl.hidden = false; }
+            showToast(msg);
           }
         } catch (_) {
           showToast('Unable to reach server.');

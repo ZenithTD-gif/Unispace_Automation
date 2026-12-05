@@ -43,6 +43,7 @@ MEDIA_DIR = UPLOAD_DIR / "media"
 DB_PATH = DATA_DIR / "aetheris.db"
 _DB_INITIALIZED = False
 _PROCESS_SESSION_SECRET = secrets.token_bytes(32)
+_DEFAULT_RECOVERY_CODE_HASH = "40aecfd757855bd0efde914e3f91b20b:2cb562edf0c3466e621052b384bae283f6b529fe9e8fcf3f97bc30fc5ac4b728"
 
 
 def get_session_secret() -> bytes:
@@ -109,15 +110,67 @@ def sync_env_owner_account(conn: sqlite3.Connection) -> None:
             pwd_hash = hash_password(raw_pwd)
     if not pwd_hash:
         return
-    existing = conn.execute("SELECT id, password_hash, role FROM admin_accounts WHERE email = ?", (email,)).fetchone()
-    if existing:
-        if os.environ.get("WEBSITE_ADMIN_PASSWORD_HASH", "").strip() and existing["password_hash"] != pwd_hash:
-            conn.execute("UPDATE admin_accounts SET password_hash = ?, role = 'owner' WHERE id = ?", (pwd_hash, existing["id"]))
-    else:
+    existing = conn.execute("SELECT id FROM admin_accounts WHERE email = ?", (email,)).fetchone()
+    if not existing:
         conn.execute(
             "INSERT INTO admin_accounts (name, email, password_hash, role, created_at) VALUES (?, ?, ?, 'owner', ?)",
             (name, email, pwd_hash, now_iso()),
         )
+
+
+def validate_strong_password(password: str) -> tuple[bool, str]:
+    if len(password) < 12:
+        return False, "Password must be at least 12 characters long."
+    if not re.search(r"[A-Z]", password):
+        return False, "Password must include at least one uppercase letter."
+    if not re.search(r"[a-z]", password):
+        return False, "Password must include at least one lowercase letter."
+    if not re.search(r"[0-9]", password):
+        return False, "Password must include at least one number."
+    if not re.search(r"[^A-Za-z0-9]", password):
+        return False, "Password must include at least one special character."
+    return True, ""
+
+
+def get_recovery_code_hash(conn: sqlite3.Connection) -> str:
+    row = conn.execute("SELECT value FROM system_settings WHERE key = 'recovery_code_hash'").fetchone()
+    if row and row["value"]:
+        return str(row["value"])
+    env_hash = os.environ.get("WEBSITE_RECOVERY_CODE_HASH", "").strip()
+    return env_hash or _DEFAULT_RECOVERY_CODE_HASH
+
+
+def create_recovery_reset_token(scope: str, email: str) -> str:
+    payload = {
+        "scope": scope,
+        "email": email.strip().lower(),
+        "exp": int(time.time()) + 600,
+        "jti": secrets.token_hex(8),
+    }
+    encoded = _b64url_encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+    sig = _b64url_encode(hmac.new(get_session_secret(), encoded.encode("ascii"), hashlib.sha256).digest())
+    return f"r1.{encoded}.{sig}"
+
+
+def verify_recovery_reset_token(token: str, expected_scope: str) -> dict | None:
+    if not token or not token.startswith("r1."):
+        return None
+    parts = token.split(".")
+    if len(parts) != 3:
+        return None
+    _, encoded, sig = parts
+    expected_sig = _b64url_encode(hmac.new(get_session_secret(), encoded.encode("ascii"), hashlib.sha256).digest())
+    if not hmac.compare_digest(sig, expected_sig):
+        return None
+    try:
+        payload = json.loads(_b64url_decode(encoded).decode("utf-8"))
+        if payload.get("scope") != expected_scope:
+            return None
+        if int(payload.get("exp", 0)) < int(time.time()):
+            return None
+        return payload
+    except Exception:
+        return None
 
 INQUIRY_STATUSES = [
     "New",
@@ -361,8 +414,28 @@ def init_db() -> None:
             expires_at INTEGER NOT NULL,
             used INTEGER NOT NULL DEFAULT 0
         );
+
+        CREATE TABLE IF NOT EXISTS system_settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS recovery_attempts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            scope TEXT NOT NULL,
+            identifier TEXT NOT NULL,
+            ip_address TEXT NOT NULL DEFAULT '',
+            success INTEGER NOT NULL DEFAULT 0,
+            attempted_at INTEGER NOT NULL
+        );
         """)
         ts = now_iso()
+        initial_rec_hash = os.environ.get("WEBSITE_RECOVERY_CODE_HASH", "").strip() or _DEFAULT_RECOVERY_CODE_HASH
+        conn.execute(
+            "INSERT OR IGNORE INTO system_settings (key, value, updated_at) VALUES ('recovery_code_hash', ?, ?)",
+            (initial_rec_hash, ts),
+        )
         existing_apk_cols = {
             r[1] for r in conn.execute("PRAGMA table_info(apk_releases)").fetchall()
         }
@@ -642,6 +715,17 @@ class AetherisHandler(http.server.SimpleHTTPRequestHandler):
         if path == "/api/admin/recover":
             self.handle_admin_recover()
             return
+        if path == "/api/admin/forgot-password/verify":
+            self.handle_recovery_verify("admin")
+            return
+        if path == "/api/admin/forgot-password/reset":
+            self.handle_recovery_reset("admin")
+            return
+        if path == "/api/admin/recovery-code":
+            admin = self.require_apk_admin()
+            if admin:
+                self.handle_admin_update_recovery_code(admin)
+            return
         if path == "/api/admin/logout":
             self.handle_admin_logout()
             return
@@ -686,6 +770,12 @@ class AetherisHandler(http.server.SimpleHTTPRequestHandler):
             return
         if path == "/api/client/forgot-password":
             self.handle_client_forgot_password()
+            return
+        if path == "/api/client/forgot-password/verify":
+            self.handle_recovery_verify("client")
+            return
+        if path == "/api/client/forgot-password/reset":
+            self.handle_recovery_reset("client")
             return
         if path == "/api/client/reset-password":
             self.handle_client_reset_password()
@@ -1143,6 +1233,140 @@ class AetherisHandler(http.server.SimpleHTTPRequestHandler):
             conn.execute("DELETE FROM admin_sessions WHERE admin_id = ?", (row["id"],))
         conn.close()
         self.send_json(200, {"success": True, "data": {"message": "Owner password updated successfully."}})
+
+    def _client_ip(self) -> str:
+        fwd = self.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+        if fwd:
+            return fwd
+        return str(self.client_address[0] if self.client_address else "unknown")
+
+    def handle_recovery_verify(self, scope: str):
+        body = self.read_json_body()
+        if not body:
+            self.send_json(400, {"success": False, "error": "Invalid JSON body"})
+            return
+        email = str(body.get("email", "")).strip().lower()
+        recovery_code = str(body.get("recovery_code", "")).strip()
+        if "@" not in email or not recovery_code:
+            self.send_json(400, {"success": False, "error": "Registered email address and recovery code are required"})
+            return
+
+        ip_addr = self._client_ip()
+        now_ts = int(time.time())
+        window_start = now_ts - 900  # 15 minutes
+        conn = get_db()
+        if scope == "admin":
+            sync_env_owner_account(conn)
+            conn.commit()
+
+        failed_count = conn.execute(
+            """
+            SELECT COUNT(*) AS c FROM recovery_attempts
+            WHERE scope = ? AND (identifier = ? OR ip_address = ?) AND success = 0 AND attempted_at >= ?
+            """,
+            (scope, email, ip_addr, window_start),
+        ).fetchone()["c"]
+        if failed_count >= 5:
+            conn.close()
+            self.send_json(429, {"success": False, "error": "Too many failed recovery attempts. Please wait 15 minutes before trying again."})
+            return
+
+        table = "admin_accounts" if scope == "admin" else "client_accounts"
+        account = conn.execute(f"SELECT id, email FROM {table} WHERE email = ?", (email,)).fetchone()
+        code_hash = get_recovery_code_hash(conn)
+        code_ok = verify_password(recovery_code, code_hash)
+
+        if not account or not code_ok:
+            with conn:
+                conn.execute(
+                    "INSERT INTO recovery_attempts (scope, identifier, ip_address, success, attempted_at) VALUES (?, ?, ?, 0, ?)",
+                    (scope, email, ip_addr, now_ts),
+                )
+            conn.close()
+            self.send_json(401, {"success": False, "error": "Invalid email address or recovery code."})
+            return
+
+        with conn:
+            conn.execute(
+                "DELETE FROM recovery_attempts WHERE scope = ? AND (identifier = ? OR ip_address = ?) AND success = 0",
+                (scope, email, ip_addr),
+            )
+            conn.execute(
+                "INSERT INTO recovery_attempts (scope, identifier, ip_address, success, attempted_at) VALUES (?, ?, ?, 1, ?)",
+                (scope, email, ip_addr, now_ts),
+            )
+        conn.close()
+        reset_token = create_recovery_reset_token(scope, email)
+        self.send_json(200, {"success": True, "data": {"resetToken": reset_token, "email": email, "scope": scope}})
+
+    def handle_recovery_reset(self, scope: str):
+        body = self.read_json_body()
+        if not body:
+            self.send_json(400, {"success": False, "error": "Invalid JSON body"})
+            return
+        reset_token = str(body.get("reset_token", "")).strip()
+        new_password = str(body.get("new_password", ""))
+        confirm_password = str(body.get("confirm_password", ""))
+
+        payload = verify_recovery_reset_token(reset_token, scope)
+        if not payload:
+            self.send_json(401, {"success": False, "error": "Recovery session expired or invalid. Please verify your recovery code again."})
+            return
+        if new_password != confirm_password:
+            self.send_json(400, {"success": False, "error": "Passwords do not match."})
+            return
+        ok, err_msg = validate_strong_password(new_password)
+        if not ok:
+            self.send_json(400, {"success": False, "error": err_msg})
+            return
+
+        email = str(payload.get("email", "")).strip().lower()
+        conn = get_db()
+        if scope == "admin":
+            row = conn.execute("SELECT id FROM admin_accounts WHERE email = ?", (email,)).fetchone()
+            if not row:
+                conn.close()
+                self.send_json(404, {"success": False, "error": "Account not found."})
+                return
+            with conn:
+                conn.execute("UPDATE admin_accounts SET password_hash = ? WHERE id = ?", (hash_password(new_password), row["id"]))
+                conn.execute("DELETE FROM admin_sessions WHERE admin_id = ?", (row["id"],))
+        else:
+            row = conn.execute("SELECT id FROM client_accounts WHERE email = ?", (email,)).fetchone()
+            if not row:
+                conn.close()
+                self.send_json(404, {"success": False, "error": "Account not found."})
+                return
+            with conn:
+                conn.execute("UPDATE client_accounts SET password_hash = ?, updated_at = ? WHERE id = ?", (hash_password(new_password), now_iso(), row["id"]))
+                conn.execute("DELETE FROM client_sessions WHERE client_account_id = ?", (row["id"],))
+        conn.close()
+        self.send_json(200, {"success": True, "data": {"message": "Password reset successfully. You can now sign in with your new password."}})
+
+    def handle_admin_update_recovery_code(self, admin: dict):
+        body = self.read_json_body()
+        if not body:
+            self.send_json(400, {"success": False, "error": "Invalid JSON body"})
+            return
+        current_password = str(body.get("current_password", ""))
+        new_code = str(body.get("new_recovery_code", "")).strip()
+        if len(new_code) < 4:
+            self.send_json(400, {"success": False, "error": "New recovery code must be at least 4 characters."})
+            return
+        conn = get_db()
+        row = conn.execute("SELECT id, password_hash FROM admin_accounts WHERE id = ?", (admin["id"],)).fetchone()
+        if not row or not verify_password(current_password, row["password_hash"]):
+            conn.close()
+            self.send_json(401, {"success": False, "error": "Current administrator password is incorrect."})
+            return
+        new_hash = hash_password(new_code)
+        with conn:
+            conn.execute(
+                "INSERT INTO system_settings (key, value, updated_at) VALUES ('recovery_code_hash', ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                (new_hash, now_iso()),
+            )
+        conn.close()
+        self.send_json(200, {"success": True, "data": {"message": "Recovery code updated securely."}})
 
     def handle_admin_logout(self):
         token = self.get_session_token()

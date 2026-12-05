@@ -808,10 +808,12 @@ window.SMART_HOME_PAGES = (function () {
                 <label class="form-label" for="cp-pass">Password</label>
                 <input id="cp-pass" class="input-3d" type="password" required placeholder="Enter your password" autocomplete="current-password" />
               </div>
+              <div style="display:flex;justify-content:flex-end;margin-top:-4px;">
+                <a href="#/client-portal" id="cp-toggle-forgot" style="color:var(--electric-blue-bright,#38BDF8);font-weight:600;font-size:0.9rem;text-decoration:underline;cursor:pointer;">Forgot Password?</a>
+              </div>
               <div id="cp-login-error" role="alert" style="display:none;color:#FFD6DE;background:rgba(194,24,58,0.22);border:1px solid #C2183A;border-radius:10px;padding:10px 12px;font-size:0.86rem;"></div>
               <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-top:4px;">
                 <button type="submit" class="btn-3d btn-3d-primary">Login</button>
-                <a href="#/client-portal" id="cp-toggle-forgot" style="color:var(--electric-blue-bright,#38BDF8);font-weight:600;font-size:0.92rem;text-decoration:underline;cursor:pointer;">Forgot Your Password?</a>
               </div>
             </form>
           </div>
@@ -819,29 +821,52 @@ window.SMART_HOME_PAGES = (function () {
           <div id="cp-forgot-box" hidden style="display:none;gap:14px;margin-top:14px;">
             <h1 class="section-title" style="margin:0;">Reset Your Password</h1>
             <p class="card-text" style="margin:0;">
-              Enter your Unique Client ID and registered Email Address to receive a one-time reset token, then set your new password below.
+              Enter your registered Email Address and Secure Recovery Code to verify your account and set a new password.
             </p>
             <form id="cp-forgot-form" style="display:grid;gap:10px;">
               <div class="form-field">
-                <label class="form-label" for="cp-fg-client-id">Unique Client ID</label>
-                <input id="cp-fg-client-id" class="input-3d" type="text" required placeholder="e.g. CL-2026-1042" />
-              </div>
-              <div class="form-field">
                 <label class="form-label" for="cp-fg-email">Registered Email Address</label>
-                <input id="cp-fg-email" class="input-3d" type="email" required placeholder="client@example.com" />
+                <input id="cp-fg-email" class="input-3d" type="email" required placeholder="client@example.com" autocomplete="email" />
               </div>
-              <button type="submit" class="btn-3d btn-3d-primary">Send Reset Link</button>
-            </form>
-            <form id="cp-reset-form" style="display:grid;gap:10px;padding-top:12px;border-top:1px solid rgba(57,127,168,0.18);">
               <div class="form-field">
-                <label class="form-label" for="cp-rs-token">Reset Token</label>
-                <input id="cp-rs-token" class="input-3d" type="text" required placeholder="One-time Reset Token" />
+                <label class="form-label" for="cp-fg-code">Secure Recovery Code</label>
+                <div style="display:flex;gap:8px;">
+                  <input id="cp-fg-code" class="input-3d" type="password" required placeholder="Enter Recovery Code" autocomplete="off" />
+                  <button type="button" class="btn-3d btn-3d-secondary" data-cp-toggle-vis="cp-fg-code" style="min-width:74px;padding:8px 12px;font-size:0.82rem;">Show</button>
+                </div>
               </div>
+              <div id="cp-fg-error" class="card-text" hidden style="color:#b91c1c;font-size:0.85rem;font-weight:600;margin:0;"></div>
+              <button type="submit" class="btn-3d btn-3d-primary">Verify Recovery Code</button>
+            </form>
+
+            <form id="cp-reset-form" hidden style="display:none;gap:10px;padding-top:12px;border-top:1px solid rgba(57,127,168,0.18);">
+              <input id="cp-rs-token" type="hidden" />
               <div class="form-field">
                 <label class="form-label" for="cp-rs-password">New Password</label>
-                <input id="cp-rs-password" class="input-3d" type="password" minlength="8" required placeholder="New Password (minimum 8 characters)" />
+                <div style="display:flex;gap:8px;">
+                  <input id="cp-rs-password" class="input-3d" type="password" minlength="12" required placeholder="Minimum 12 characters" autocomplete="new-password" />
+                  <button type="button" class="btn-3d btn-3d-secondary" data-cp-toggle-vis="cp-rs-password" style="min-width:74px;padding:8px 12px;font-size:0.82rem;">Show</button>
+                </div>
               </div>
-              <button type="submit" class="btn-3d btn-3d-secondary">Update Password</button>
+              <div class="form-field">
+                <label class="form-label" for="cp-rs-confirm">Confirm New Password</label>
+                <div style="display:flex;gap:8px;">
+                  <input id="cp-rs-confirm" class="input-3d" type="password" minlength="12" required placeholder="Re-enter new password" autocomplete="new-password" />
+                  <button type="button" class="btn-3d btn-3d-secondary" data-cp-toggle-vis="cp-rs-confirm" style="min-width:74px;padding:8px 12px;font-size:0.82rem;">Show</button>
+                </div>
+              </div>
+              <div style="display:grid;gap:6px;">
+                <div style="display:flex;justify-content:space-between;font-size:0.8rem;">
+                  <span>Password Strength</span>
+                  <strong id="cp-strength-label">Too Weak</strong>
+                </div>
+                <div style="height:8px;border-radius:999px;background:rgba(57,127,168,0.16);overflow:hidden;">
+                  <div id="cp-strength-fill" style="height:100%;width:0%;border-radius:999px;transition:width 0.2s ease;"></div>
+                </div>
+                <div class="card-text" style="font-size:0.78rem;margin:2px 0 0;">12+ chars • Uppercase • Lowercase • Number • Special character</div>
+              </div>
+              <div id="cp-rs-error" class="card-text" hidden style="color:#b91c1c;font-size:0.85rem;font-weight:600;margin:0;"></div>
+              <button type="submit" class="btn-3d btn-3d-primary">Reset Password</button>
             </form>
             <div>
               <button type="button" id="cp-back-to-login" class="btn-3d btn-3d-secondary">Back to Login</button>

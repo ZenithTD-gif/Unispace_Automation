@@ -131,44 +131,226 @@
     }
   }
 
+  function evaluatePasswordStrength(pwd) {
+    const rules = {
+      len: pwd.length >= 12,
+      upper: /[A-Z]/.test(pwd),
+      lower: /[a-z]/.test(pwd),
+      num: /[0-9]/.test(pwd),
+      special: /[^A-Za-z0-9]/.test(pwd)
+    };
+    const score = Object.values(rules).filter(Boolean).length;
+    let label = 'Too Weak';
+    let color = '#dc2626';
+    if (score === 5) { label = 'Strong'; color = '#16a34a'; }
+    else if (score >= 4) { label = 'Good'; color = '#0284c7'; }
+    else if (score >= 2) { label = 'Fair'; color = '#d97706'; }
+    return { rules, score, pct: Math.round((score / 5) * 100), label, color, valid: score === 5 };
+  }
+
   function renderAuthScreen() {
     const isSetup = state.auth?.needsSetup;
     root.innerHTML = `
       <div class="container" style="padding:56px 0;">
-        <div class="panel-3d card-pad" style="max-width:480px;margin:0 auto;">
+        <div class="panel-3d card-pad" style="max-width:490px;margin:0 auto;">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;">
             <span class="eyebrow-3d">${isSetup ? 'Initial Owner Setup' : 'Secure Admin Portal'}</span>
             <a class="badge-3d" style="text-decoration:none;" href="/#/home">Public Site</a>
           </div>
-          <h1 class="section-title" style="font-size:1.75rem;">
-            ${isSetup ? 'Create Owner Administrator' : 'Administrator Sign In'}
-          </h1>
-          <p class="card-text" style="margin:8px 0 20px;">
-            ${isSetup
-              ? 'No administrator account exists yet. Create the primary owner account to unlock website management.'
-              : 'Public admin registration is disabled. Sign in with your owner or administrator credentials.'}
-          </p>
-          <form id="auth-form" style="display:grid;gap:14px;">
-            ${isSetup ? `
+
+          <div id="admin-login-view">
+            <h1 class="section-title" style="font-size:1.75rem;">
+              ${isSetup ? 'Create Owner Administrator' : 'Administrator Sign In'}
+            </h1>
+            <p class="card-text" style="margin:8px 0 20px;">
+              ${isSetup
+                ? 'No administrator account exists yet. Create the primary owner account to unlock website management.'
+                : 'Public admin registration is disabled. Sign in with your owner or administrator credentials.'}
+            </p>
+            <form id="auth-form" style="display:grid;gap:14px;">
+              ${isSetup ? `
+                <div class="form-field">
+                  <label class="form-label" for="auth-name">Owner Name</label>
+                  <input id="auth-name" class="input-3d" type="text" required placeholder="Founder / Owner Name" />
+                </div>` : ''}
               <div class="form-field">
-                <label class="form-label" for="auth-name">Owner Name</label>
-                <input id="auth-name" class="input-3d" type="text" required placeholder="Founder / Owner Name" />
-              </div>` : ''}
-            <div class="form-field">
-              <label class="form-label" for="auth-email">Administrator Email</label>
-              <input id="auth-email" class="input-3d" type="email" required placeholder="owner@aetherishome.com" />
+                <label class="form-label" for="auth-email">Administrator Email</label>
+                <input id="auth-email" class="input-3d" type="email" required placeholder="owner@aetherishome.com" autocomplete="email" />
+              </div>
+              <div class="form-field">
+                <label class="form-label" for="auth-pass">Password</label>
+                <input id="auth-pass" class="input-3d" type="password" required minlength="8" placeholder="Minimum 8 characters" autocomplete="current-password" />
+              </div>
+              ${!isSetup ? `
+                <div style="display:flex;justify-content:flex-end;margin-top:-4px;">
+                  <a href="#forgot-password" id="admin-forgot-toggle" style="color:var(--electric-blue-bright);font-weight:600;font-size:0.88rem;text-decoration:underline;cursor:pointer;">Forgot Password?</a>
+                </div>
+              ` : ''}
+              <button type="submit" class="btn-3d btn-3d-primary">
+                ${isSetup ? 'Create Owner Account & Enter Portal' : 'Sign In to Admin Portal'}
+              </button>
+            </form>
+          </div>
+
+          ${!isSetup ? `
+            <div id="admin-forgot-view" hidden style="display:none;gap:14px;">
+              <h1 class="section-title" style="font-size:1.65rem;margin:0;">Owner Password Recovery</h1>
+              <p class="card-text" style="margin:0;">
+                Enter your registered Administrator Email and the Secure Recovery Code to verify your identity.
+              </p>
+
+              <form id="admin-forgot-verify-form" style="display:grid;gap:12px;">
+                <div class="form-field">
+                  <label class="form-label" for="admin-fg-email">Registered Administrator Email</label>
+                  <input id="admin-fg-email" class="input-3d" type="email" required placeholder="owner@aetherishome.com" autocomplete="email" />
+                </div>
+                <div class="form-field">
+                  <label class="form-label" for="admin-fg-code">Secure Recovery Code</label>
+                  <div style="display:flex;gap:8px;">
+                    <input id="admin-fg-code" class="input-3d" type="password" required placeholder="Enter Recovery Code" autocomplete="off" />
+                    <button type="button" class="btn-3d btn-3d-secondary" data-toggle-vis="admin-fg-code" style="min-width:74px;padding:8px 12px;font-size:0.82rem;">Show</button>
+                  </div>
+                </div>
+                <div id="admin-fg-error" class="card-text" hidden style="color:#b91c1c;font-size:0.85rem;font-weight:600;margin:0;"></div>
+                <button type="submit" class="btn-3d btn-3d-primary">Verify Recovery Code</button>
+              </form>
+
+              <form id="admin-forgot-reset-form" hidden style="display:none;gap:12px;">
+                <input id="admin-rs-token" type="hidden" />
+                <div class="form-field">
+                  <label class="form-label" for="admin-rs-pass">New Password</label>
+                  <div style="display:flex;gap:8px;">
+                    <input id="admin-rs-pass" class="input-3d" type="password" required minlength="12" placeholder="Minimum 12 characters" autocomplete="new-password" />
+                    <button type="button" class="btn-3d btn-3d-secondary" data-toggle-vis="admin-rs-pass" style="min-width:74px;padding:8px 12px;font-size:0.82rem;">Show</button>
+                  </div>
+                </div>
+                <div class="form-field">
+                  <label class="form-label" for="admin-rs-confirm">Confirm New Password</label>
+                  <div style="display:flex;gap:8px;">
+                    <input id="admin-rs-confirm" class="input-3d" type="password" required minlength="12" placeholder="Re-enter new password" autocomplete="new-password" />
+                    <button type="button" class="btn-3d btn-3d-secondary" data-toggle-vis="admin-rs-confirm" style="min-width:74px;padding:8px 12px;font-size:0.82rem;">Show</button>
+                  </div>
+                </div>
+                <div style="display:grid;gap:6px;">
+                  <div style="display:flex;justify-content:space-between;font-size:0.8rem;">
+                    <span>Password Strength</span>
+                    <strong id="admin-strength-label">Too Weak</strong>
+                  </div>
+                  <div class="apk-progress-track"><div id="admin-strength-fill" class="apk-progress-fill" style="width:0%;"></div></div>
+                  <div id="admin-strength-rules" class="card-text" style="font-size:0.78rem;margin:2px 0 0;">12+ chars • Uppercase • Lowercase • Number • Special character</div>
+                </div>
+                <div id="admin-rs-error" class="card-text" hidden style="color:#b91c1c;font-size:0.85rem;font-weight:600;margin:0;"></div>
+                <button type="submit" class="btn-3d btn-3d-primary">Reset Password</button>
+              </form>
+
+              <div>
+                <button type="button" id="admin-fg-back" class="btn-3d btn-3d-secondary" style="width:100%;">Back to Login</button>
+              </div>
             </div>
-            <div class="form-field">
-              <label class="form-label" for="auth-pass">Password</label>
-              <input id="auth-pass" class="input-3d" type="password" required minlength="8" placeholder="Minimum 8 characters" />
-            </div>
-            <button type="submit" class="btn-3d btn-3d-primary">
-              ${isSetup ? 'Create Owner Account & Enter Portal' : 'Sign In to Admin Portal'}
-            </button>
-          </form>
+          ` : ''}
         </div>
       </div>
     `;
+
+    root.querySelectorAll('[data-toggle-vis]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const target = document.getElementById(btn.getAttribute('data-toggle-vis'));
+        if (!target) return;
+        const isPwd = target.type === 'password';
+        target.type = isPwd ? 'text' : 'password';
+        btn.textContent = isPwd ? 'Hide' : 'Show';
+      });
+    });
+
+    const loginView = document.getElementById('admin-login-view');
+    const forgotView = document.getElementById('admin-forgot-view');
+    document.getElementById('admin-forgot-toggle')?.addEventListener('click', (e) => {
+      e.preventDefault();
+      if (!loginView || !forgotView) return;
+      loginView.hidden = true;
+      loginView.style.display = 'none';
+      forgotView.hidden = false;
+      forgotView.style.display = 'grid';
+      const emailVal = document.getElementById('auth-email')?.value.trim();
+      if (emailVal) document.getElementById('admin-fg-email').value = emailVal;
+    });
+    document.getElementById('admin-fg-back')?.addEventListener('click', () => {
+      if (!loginView || !forgotView) return;
+      forgotView.hidden = true;
+      forgotView.style.display = 'none';
+      loginView.hidden = false;
+      loginView.style.display = 'block';
+    });
+
+    document.getElementById('admin-forgot-verify-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const errEl = document.getElementById('admin-fg-error');
+      errEl.hidden = true;
+      try {
+        const data = await api('/api/admin/forgot-password/verify', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            email: document.getElementById('admin-fg-email').value.trim(),
+            recovery_code: document.getElementById('admin-fg-code').value.trim()
+          })
+        });
+        document.getElementById('admin-rs-token').value = data.resetToken;
+        document.getElementById('admin-forgot-verify-form').style.display = 'none';
+        const resetForm = document.getElementById('admin-forgot-reset-form');
+        resetForm.hidden = false;
+        resetForm.style.display = 'grid';
+        showToast('Recovery code verified. Create your new strong password.');
+      } catch (err) {
+        errEl.textContent = err.message;
+        errEl.hidden = false;
+        showToast(err.message);
+      }
+    });
+
+    document.getElementById('admin-rs-pass')?.addEventListener('input', (e) => {
+      const s = evaluatePasswordStrength(e.target.value);
+      const fill = document.getElementById('admin-strength-fill');
+      const label = document.getElementById('admin-strength-label');
+      if (fill) { fill.style.width = `${s.pct}%`; fill.style.background = s.color; }
+      if (label) { label.textContent = s.label; label.style.color = s.color; }
+    });
+
+    document.getElementById('admin-forgot-reset-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const errEl = document.getElementById('admin-rs-error');
+      errEl.hidden = true;
+      const new_password = document.getElementById('admin-rs-pass').value;
+      const confirm_password = document.getElementById('admin-rs-confirm').value;
+      const s = evaluatePasswordStrength(new_password);
+      if (!s.valid) {
+        errEl.textContent = 'Password must be 12+ characters with uppercase, lowercase, number, and special character.';
+        errEl.hidden = false;
+        return;
+      }
+      if (new_password !== confirm_password) {
+        errEl.textContent = 'Passwords do not match.';
+        errEl.hidden = false;
+        return;
+      }
+      try {
+        await api('/api/admin/forgot-password/reset', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            reset_token: document.getElementById('admin-rs-token').value,
+            new_password,
+            confirm_password
+          })
+        });
+        showToast('Password reset successfully. Please sign in with your new password.');
+        renderAuthScreen();
+      } catch (err) {
+        errEl.textContent = err.message;
+        errEl.hidden = false;
+        showToast(err.message);
+      }
+    });
 
     document.getElementById('auth-form').addEventListener('submit', async (e) => {
       e.preventDefault();
@@ -264,6 +446,31 @@
           `).join('')}
         </div>
       </div>
+
+      ${['owner', 'admin'].includes(String(state.auth?.admin?.role || '').toLowerCase()) ? `
+        <div class="panel-3d card-pad" style="display:grid;gap:12px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
+            <div>
+              <h2 class="card-title" style="margin:0;">Security: Recovery Code Settings</h2>
+              <p class="card-text" style="margin:4px 0 0;font-size:0.86rem;">Update the hashed password recovery code used for Forgot Password verification.</p>
+            </div>
+            <span class="badge-3d">PBKDF2-SHA256 Protected</span>
+          </div>
+          <form id="admin-recovery-code-form" class="grid-3" style="align-items:end;">
+            <div class="form-field">
+              <label class="form-label" for="rec-curr-pass">Current Admin Password</label>
+              <input id="rec-curr-pass" class="input-3d" type="password" required placeholder="Enter current password" />
+            </div>
+            <div class="form-field">
+              <label class="form-label" for="rec-new-code">New Recovery Code</label>
+              <input id="rec-new-code" class="input-3d" type="password" required minlength="4" placeholder="New recovery code (4+ chars)" />
+            </div>
+            <div>
+              <button type="submit" class="btn-3d btn-3d-primary" style="width:100%;">Update Recovery Code</button>
+            </div>
+          </form>
+        </div>
+      ` : ''}
     `;
   }
 
@@ -1006,6 +1213,26 @@
       state.auth = { ...state.auth, authenticated: false, admin: null };
       render();
       showToast('Signed out.');
+    });
+
+    // Security: Recovery Code Update
+    document.getElementById('admin-recovery-code-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      try {
+        await api('/api/admin/recovery-code', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            current_password: document.getElementById('rec-curr-pass').value,
+            new_recovery_code: document.getElementById('rec-new-code').value.trim()
+          })
+        });
+        document.getElementById('rec-curr-pass').value = '';
+        document.getElementById('rec-new-code').value = '';
+        showToast('Recovery code updated securely.');
+      } catch (err) {
+        showToast(err.message);
+      }
     });
 
     // Content CMS
