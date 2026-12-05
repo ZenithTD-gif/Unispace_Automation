@@ -5,6 +5,7 @@ Section 2: Persistent CMS, Services, Projects, Inquiries, Quotations, APK Releas
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import http.cookies
@@ -41,6 +42,82 @@ APK_DIR = UPLOAD_DIR / "apk"
 MEDIA_DIR = UPLOAD_DIR / "media"
 DB_PATH = DATA_DIR / "aetheris.db"
 _DB_INITIALIZED = False
+_PROCESS_SESSION_SECRET = secrets.token_bytes(32)
+
+
+def get_session_secret() -> bytes:
+    raw = (
+        os.environ.get("WEBSITE_SESSION_SECRET", "").strip()
+        or SUPABASE_CONFIG.service_role_key.strip()
+    )
+    if raw:
+        return hashlib.sha256(raw.encode("utf-8")).digest()
+    return _PROCESS_SESSION_SECRET
+
+
+def _b64url_encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _b64url_decode(text: str) -> bytes:
+    pad = "=" * ((4 - len(text) % 4) % 4)
+    return base64.urlsafe_b64decode(text + pad)
+
+
+def create_signed_admin_token(admin_info: dict, expires: int) -> str:
+    payload = {
+        "id": int(admin_info["id"]),
+        "name": str(admin_info["name"]),
+        "email": str(admin_info["email"]),
+        "role": str(admin_info["role"]),
+        "exp": int(expires),
+        "jti": secrets.token_hex(8),
+    }
+    encoded = _b64url_encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+    sig = _b64url_encode(hmac.new(get_session_secret(), encoded.encode("ascii"), hashlib.sha256).digest())
+    return f"v1.{encoded}.{sig}"
+
+
+def verify_signed_admin_token(token: str) -> dict | None:
+    if not token or not token.startswith("v1."):
+        return None
+    parts = token.split(".")
+    if len(parts) != 3:
+        return None
+    _, encoded, sig = parts
+    expected_sig = _b64url_encode(hmac.new(get_session_secret(), encoded.encode("ascii"), hashlib.sha256).digest())
+    if not hmac.compare_digest(sig, expected_sig):
+        return None
+    try:
+        payload = json.loads(_b64url_decode(encoded).decode("utf-8"))
+        if int(payload.get("exp", 0)) < int(time.time()):
+            return None
+        return payload
+    except Exception:
+        return None
+
+
+def sync_env_owner_account(conn: sqlite3.Connection) -> None:
+    email = os.environ.get("WEBSITE_ADMIN_EMAIL", "").strip().lower()
+    if not email or "@" not in email:
+        return
+    name = os.environ.get("WEBSITE_ADMIN_NAME", "").strip() or "UniSpace Owner"
+    pwd_hash = os.environ.get("WEBSITE_ADMIN_PASSWORD_HASH", "").strip()
+    if not pwd_hash:
+        raw_pwd = os.environ.get("WEBSITE_ADMIN_PASSWORD", "")
+        if len(raw_pwd) >= 8:
+            pwd_hash = hash_password(raw_pwd)
+    if not pwd_hash:
+        return
+    existing = conn.execute("SELECT id, password_hash, role FROM admin_accounts WHERE email = ?", (email,)).fetchone()
+    if existing:
+        if os.environ.get("WEBSITE_ADMIN_PASSWORD_HASH", "").strip() and existing["password_hash"] != pwd_hash:
+            conn.execute("UPDATE admin_accounts SET password_hash = ?, role = 'owner' WHERE id = ?", (pwd_hash, existing["id"]))
+    else:
+        conn.execute(
+            "INSERT INTO admin_accounts (name, email, password_hash, role, created_at) VALUES (?, ?, ?, 'owner', ?)",
+            (name, email, pwd_hash, now_iso()),
+        )
 
 INQUIRY_STATUSES = [
     "New",
@@ -306,6 +383,7 @@ def init_db() -> None:
                 """,
                 (k, v, v, ts),
             )
+        sync_env_owner_account(conn)
     conn.close()
 
 
@@ -378,11 +456,21 @@ class AetherisHandler(http.server.SimpleHTTPRequestHandler):
                 return c["aetheris_admin_session"].value
         return None
 
-    def require_admin(self) -> sqlite3.Row | None:
-        token = self.get_session_token()
+    def admin_cookie_header(self, token: str, max_age: int = 86400) -> str:
+        secure_flag = "; Secure" if _IS_VERCEL else ""
+        return f"aetheris_admin_session={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure_flag}"
+
+    def resolve_admin_from_token(self, token: str | None) -> dict | None:
         if not token:
-            self.send_json(401, {"success": False, "error": "Authentication required"})
             return None
+        signed = verify_signed_admin_token(token)
+        if signed:
+            return {
+                "id": signed["id"],
+                "name": signed["name"],
+                "email": signed["email"],
+                "role": signed["role"],
+            }
         conn = get_db()
         row = conn.execute(
             """
@@ -398,10 +486,20 @@ class AetherisHandler(http.server.SimpleHTTPRequestHandler):
                 with conn:
                     conn.execute("DELETE FROM admin_sessions WHERE token = ?", (token,))
             conn.close()
-            self.send_json(401, {"success": False, "error": "Session expired or invalid"})
             return None
         conn.close()
-        return row
+        return {"id": row["id"], "name": row["name"], "email": row["email"], "role": row["role"]}
+
+    def require_admin(self) -> dict | None:
+        token = self.get_session_token()
+        if not token:
+            self.send_json(401, {"success": False, "error": "Authentication required"})
+            return None
+        admin = self.resolve_admin_from_token(token)
+        if not admin:
+            self.send_json(401, {"success": False, "error": "Session expired or invalid"})
+            return None
+        return admin
 
     def require_apk_admin(self) -> sqlite3.Row | None:
         row = self.require_admin()
@@ -540,6 +638,9 @@ class AetherisHandler(http.server.SimpleHTTPRequestHandler):
             return
         if path == "/api/admin/login":
             self.handle_admin_login()
+            return
+        if path == "/api/admin/recover":
+            self.handle_admin_recover()
             return
         if path == "/api/admin/logout":
             self.handle_admin_logout()
@@ -934,21 +1035,12 @@ class AetherisHandler(http.server.SimpleHTTPRequestHandler):
     # ---------- Admin Auth ----------
     def handle_admin_auth_status(self):
         conn = get_db()
+        sync_env_owner_account(conn)
+        conn.commit()
         count = conn.execute("SELECT COUNT(*) AS c FROM admin_accounts").fetchone()["c"]
-        token = self.get_session_token()
-        admin = None
-        if token:
-            row = conn.execute(
-                """
-                SELECT a.id, a.name, a.email, a.role, s.expires_at
-                FROM admin_sessions s JOIN admin_accounts a ON a.id = s.admin_id
-                WHERE s.token = ?
-                """,
-                (token,),
-            ).fetchone()
-            if row and row["expires_at"] >= int(time.time()):
-                admin = {"id": row["id"], "name": row["name"], "email": row["email"], "role": row["role"]}
         conn.close()
+        token = self.get_session_token()
+        admin = self.resolve_admin_from_token(token)
         self.send_json(200, {"success": True, "data": {"needsSetup": count == 0, "authenticated": admin is not None, "admin": admin}})
 
     def handle_admin_setup(self):
@@ -964,6 +1056,7 @@ class AetherisHandler(http.server.SimpleHTTPRequestHandler):
             return
 
         conn = get_db()
+        sync_env_owner_account(conn)
         count = conn.execute("SELECT COUNT(*) AS c FROM admin_accounts").fetchone()["c"]
         if count > 0:
             conn.close()
@@ -971,7 +1064,6 @@ class AetherisHandler(http.server.SimpleHTTPRequestHandler):
             return
 
         ts = now_iso()
-        token = secrets.token_urlsafe(32)
         expires = int(time.time()) + 86400
         with conn:
             cur = conn.execute(
@@ -979,6 +1071,8 @@ class AetherisHandler(http.server.SimpleHTTPRequestHandler):
                 (name, email, hash_password(password), ts),
             )
             admin_id = cur.lastrowid
+            admin_info = {"id": admin_id, "name": name, "email": email, "role": "owner"}
+            token = create_signed_admin_token(admin_info, expires)
             conn.execute(
                 "INSERT INTO admin_sessions (token, admin_id, expires_at, created_at) VALUES (?, ?, ?, ?)",
                 (token, admin_id, expires, ts),
@@ -986,8 +1080,8 @@ class AetherisHandler(http.server.SimpleHTTPRequestHandler):
         conn.close()
         self.send_json(
             201,
-            {"success": True, "data": {"admin": {"id": admin_id, "name": name, "email": email, "role": "owner"}}},
-            {"Set-Cookie": f"aetheris_admin_session={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=86400"},
+            {"success": True, "data": {"admin": admin_info}},
+            {"Set-Cookie": self.admin_cookie_header(token, 86400)},
         )
 
     def handle_admin_login(self):
@@ -998,13 +1092,16 @@ class AetherisHandler(http.server.SimpleHTTPRequestHandler):
         email = str(body.get("email", "")).strip().lower()
         password = str(body.get("password", ""))
         conn = get_db()
+        sync_env_owner_account(conn)
+        conn.commit()
         row = conn.execute("SELECT * FROM admin_accounts WHERE email = ?", (email,)).fetchone()
         if not row or not verify_password(password, row["password_hash"]):
             conn.close()
             self.send_json(401, {"success": False, "error": "Invalid administrator credentials"})
             return
-        token = secrets.token_urlsafe(32)
         expires = int(time.time()) + 86400
+        admin_info = {"id": row["id"], "name": row["name"], "email": row["email"], "role": row["role"]}
+        token = create_signed_admin_token(admin_info, expires)
         with conn:
             conn.execute(
                 "INSERT INTO admin_sessions (token, admin_id, expires_at, created_at) VALUES (?, ?, ?, ?)",
@@ -1013,9 +1110,39 @@ class AetherisHandler(http.server.SimpleHTTPRequestHandler):
         conn.close()
         self.send_json(
             200,
-            {"success": True, "data": {"admin": {"id": row["id"], "name": row["name"], "email": row["email"], "role": row["role"]}}},
-            {"Set-Cookie": f"aetheris_admin_session={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=86400"},
+            {"success": True, "data": {"admin": admin_info}},
+            {"Set-Cookie": self.admin_cookie_header(token, 86400)},
         )
+
+    def handle_admin_recover(self):
+        configured_key = os.environ.get("WEBSITE_ADMIN_RECOVERY_KEY", "").strip()
+        if not configured_key:
+            self.send_json(403, {"success": False, "error": "Owner recovery key is not configured on the server"})
+            return
+        body = self.read_json_body()
+        if not body:
+            self.send_json(400, {"success": False, "error": "Invalid JSON body"})
+            return
+        provided_key = str(body.get("recovery_key", "")).strip()
+        email = str(body.get("email", "")).strip().lower()
+        new_password = str(body.get("new_password", ""))
+        if not provided_key or not hmac.compare_digest(provided_key, configured_key):
+            self.send_json(403, {"success": False, "error": "Invalid recovery key"})
+            return
+        if "@" not in email or len(new_password) < 8:
+            self.send_json(400, {"success": False, "error": "Valid email and new password (8+ chars) required"})
+            return
+        conn = get_db()
+        row = conn.execute("SELECT id FROM admin_accounts WHERE email = ?", (email,)).fetchone()
+        if not row:
+            conn.close()
+            self.send_json(404, {"success": False, "error": "Administrator account not found for that email"})
+            return
+        with conn:
+            conn.execute("UPDATE admin_accounts SET password_hash = ? WHERE id = ?", (hash_password(new_password), row["id"]))
+            conn.execute("DELETE FROM admin_sessions WHERE admin_id = ?", (row["id"],))
+        conn.close()
+        self.send_json(200, {"success": True, "data": {"message": "Owner password updated successfully."}})
 
     def handle_admin_logout(self):
         token = self.get_session_token()
@@ -1027,7 +1154,7 @@ class AetherisHandler(http.server.SimpleHTTPRequestHandler):
         self.send_json(
             200,
             {"success": True},
-            {"Set-Cookie": "aetheris_admin_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"},
+            {"Set-Cookie": self.admin_cookie_header("", 0)},
         )
 
     # ---------- Admin Dashboard & CRUD ----------
